@@ -21,6 +21,8 @@ const dataHome = argVal("--home", path.join(os.homedir(), ".speedrun"));
 const sinceMs = Date.now() - days * 86400_000;
 const EPISODE_GAP_MS = 15 * 60_000;
 const PARALLEL_GAP_MS = 350;
+// 同一个 shell 脚本/循环串行调多次 spr run 时相邻间隔约 120~200ms；LLM 思考再发起下一轮通常 ≥2s
+const TURN_GAP_MS = 1500;
 
 const invFile = path.join(dataHome, "session", "invocations.jsonl");
 const rows = fs.existsSync(invFile)
@@ -58,6 +60,7 @@ for (const r of mainRows) {
 }
 
 const episodes = [];
+let serialBatchCalls = 0;
 for (const [sessionKey, list] of bySession) {
   list.sort((a, b) => a.ts - b.ts);
   let ep = null;
@@ -66,9 +69,12 @@ for (const [sessionKey, list] of bySession) {
       ep = { sessionKey, host: r.caller?.host ?? "unknown", startTs: r.ts, endTs: r.ts + (r.ms ?? 0), rows: [r], turns: 1, lastBatchEnd: r.ts + (r.ms ?? 0) };
       episodes.push(ep);
     } else {
-      // 同一轮并行发出的多条命令（启动时间早于上一条结束，或间隔极短）合并算 1 个 turn
-      if (r.ts > ep.lastBatchEnd && r.ts - ep.rows.at(-1).ts > PARALLEL_GAP_MS) {
+      const gapAfterPrevEnd = r.ts - ep.lastBatchEnd;
+      // 同一轮并行发出的多条命令，或同一个 shell 循环无缝串行拉起（间隔 < TURN_GAP_MS）合并算 1 个 turn
+      if (gapAfterPrevEnd > TURN_GAP_MS && r.ts - ep.rows.at(-1).ts > PARALLEL_GAP_MS) {
         ep.turns++;
+      } else if (gapAfterPrevEnd > 0 && gapAfterPrevEnd <= TURN_GAP_MS && r.cmd === "run" && r.mode === "action" && ep.rows.at(-1).cmd === "run" && ep.rows.at(-1).mode === "action") {
+        serialBatchCalls++;
       }
       ep.lastBatchEnd = Math.max(ep.lastBatchEnd, r.ts + (r.ms ?? 0));
       ep.endTs = Math.max(ep.endTs, r.ts + (r.ms ?? 0));
@@ -77,8 +83,9 @@ for (const [sessionKey, list] of bySession) {
   }
 }
 
-const reuseEps = episodes.filter((e) => e.rows.some((r) => r.cmd === "run") && !e.rows.some((r) => r.cmd === "debug"));
+const reuseEps = episodes.filter((e) => e.rows.some((r) => r.cmd === "run") && !e.rows.some((r) => r.cmd === "debug" || r.cmd === "test"));
 const exploreEps = episodes.filter((e) => e.rows.some((r) => r.cmd === "debug"));
+const testEps = episodes.filter((e) => e.rows.some((r) => r.cmd === "test"));
 const turnsSummary = (eps) => {
   const t = eps.map((e) => e.turns).sort((a, b) => a - b);
   return t.length ? `共 ${t.length} 段，p50=${pQuantile(t, 0.5)} turns，p90=${pQuantile(t, 0.9)} turns，max=${t.at(-1)} turns` : "无";
@@ -119,15 +126,19 @@ const reusedActions = usedActions.filter(([, s]) => s.size >= 2);
 const debugOpens = mainRows.filter((r) => r.cmd === "debug" && r.tool === "navigate" && typeof r.siteActions === "number");
 const debugWithExisting = debugOpens.filter((r) => r.siteActions > 0);
 
-// 4. 前台 run 首跑通过率、分段耗时与错误统计
-const mainRuns = mainRows.filter((r) => r.cmd === "run");
+// 4. 前台 run 首跑通过率、分段耗时与错误统计（剔除 --help 与 test-* 调试用例）
+const isTestRow = (r) => r.name === "test-nav" || r.name === "test-req-fail" || (r.calls ?? []).some((c) => c.name === "test-nav");
+const mainRuns = mainRows.filter((r) => r.cmd === "run" && r.mode && r.mode !== "help" && !isTestRow(r));
 const okRuns = mainRuns.filter((r) => r.status === "ok");
+const strictOkRuns = okRuns.filter((r) => !(r.calls ?? []).some((c) => c.status !== "success") && r.result?.empty !== true);
 const okMs = okRuns.map((r) => r.ms ?? 0).sort((a, b) => a - b);
 const errCounts = {};
 for (const r of mainRuns.filter((x) => x.status !== "ok")) {
   const k = r.error?.code ?? `status:${r.status}`;
   errCounts[k] = (errCounts[k] ?? 0) + 1;
 }
+const singleRuns = mainRuns.filter((r) => r.mode === "action" && !(r.calls ?? []).length && r.perf);
+const singleOpenMs = singleRuns.map((r) => r.perf.openMs ?? 0).sort((a, b) => a - b);
 const perfTotals = { openMs: 0, navMs: 0, reqMs: 0, domMs: 0, count: 0 };
 const opsTotals = { nav: 0, req: 0, dom: 0, eval: 0 };
 for (const r of mainRuns) {
@@ -145,11 +156,23 @@ for (const r of mainRuns) {
     opsTotals.eval += r.ops.eval ?? 0;
   }
 }
+const mainDbg = mainRows.filter((r) => r.cmd === "debug");
+const mainDbgFail = mainDbg.filter((r) => r.status !== "ok");
+const mainTest = mainRows.filter((r) => r.cmd === "test");
+const mainTestFail = mainTest.filter((r) => r.status !== "ok");
+const testSteps = mainTest.filter((r) => r.tool === "steps").length;
+const testJsErrs = mainTest.reduce((s, r) => s + (Number(r.jsErrors) || 0), 0);
+const testNetErrs = mainTest.reduce((s, r) => s + (Number(r.netErrors) || 0), 0);
+const distRuns = rows.filter((r) => r.caller?.role === "distiller" && r.cmd === "run");
+const distFail = distRuns.filter((r) => r.status !== "ok");
 
 console.log(`=== speedrun 统计（最近 ${days} 天，共 ${rows.length} 条调用，前台 ${mainRows.length} 条 / distiller ${rows.length - mainRows.length} 条）===\n`);
-console.log(`1. 前台任务轮次（turns）`);
+console.log(`1. 前台任务轮次（turns，相邻间隔 ≤${TURN_GAP_MS}ms 的并行/脚本串行合并为 1 轮）`);
 console.log(`   - 纯复用任务段：${turnsSummary(reuseEps)}`);
-console.log(`   - 含 debug 探索段：${turnsSummary(exploreEps)}\n`);
+console.log(`   - 含 debug 探索段：${turnsSummary(exploreEps)}`);
+if (testEps.length) console.log(`   - 含 test 验收段：${turnsSummary(testEps)}`);
+if (serialBatchCalls) console.log(`   - 外部脚本串行单调 spr run：${serialBatchCalls} 次（可改 spr run -e 并发提速）`);
+console.log("");
 
 console.log(`2. 窗口沉淀漏斗`);
 console.log(`   - 活跃 debug 窗口：${allDebugWins.size} 个，发出沉淀提示：${windowsPrompted.size} 个`);
@@ -165,10 +188,18 @@ console.log(`   - 跨任务段复用率（被调过的 action 中 ≥2 段使用
 console.log(`   - 开 debug 时同站已有 action 比例：${pct(debugWithExisting.length, debugOpens.length)}\n`);
 
 console.log(`4. 前台 spr run 质量与耗时（共 ${mainRuns.length} 次，其中 -e 内联 ${mainRuns.filter((r) => r.mode === "inline").length} 次）`);
-console.log(`   - 成功率：${pct(okRuns.length, mainRuns.length)}，耗时 p50=${(pQuantile(okMs, 0.5) / 1000).toFixed(2)}s，p90=${(pQuantile(okMs, 0.9) / 1000).toFixed(2)}s`);
+console.log(`   - 成功率：${pct(okRuns.length, mainRuns.length)}（严格无子调用失败/空返回：${pct(strictOkRuns.length, mainRuns.length)}），耗时 p50=${(pQuantile(okMs, 0.5) / 1000).toFixed(2)}s，p90=${(pQuantile(okMs, 0.9) / 1000).toFixed(2)}s`);
 if (Object.keys(errCounts).length) console.log(`   - 非成功分类：${JSON.stringify(errCounts)}`);
+if (singleOpenMs.length) {
+  console.log(`   - 单 action 开窗 openMs（${singleOpenMs.length} 次）：p50=${pQuantile(singleOpenMs, 0.5)}ms, p90=${pQuantile(singleOpenMs, 0.9)}ms, avg=${Math.round(singleOpenMs.reduce((a, b) => a + b, 0) / singleOpenMs.length)}ms`);
+}
 if (perfTotals.count) {
   const n = perfTotals.count;
-  console.log(`   - 平均分段耗时（${n} 次）：open=${Math.round(perfTotals.openMs / n)}ms, nav=${Math.round(perfTotals.navMs / n)}ms, req=${Math.round(perfTotals.reqMs / n)}ms, dom=${Math.round(perfTotals.domMs / n)}ms`);
+  console.log(`   - 全量累计分段均值（${n} 次）：open=${Math.round(perfTotals.openMs / n)}ms, nav=${Math.round(perfTotals.navMs / n)}ms, req=${Math.round(perfTotals.reqMs / n)}ms, dom=${Math.round(perfTotals.domMs / n)}ms`);
   console.log(`   - 累计操作分布：req=${opsTotals.req}, nav=${opsTotals.nav}, dom=${opsTotals.dom}, eval=${opsTotals.eval}`);
+}
+console.log(`   - 其余失败：debug ${mainDbgFail.length}/${mainDbg.length}，distiller ${distFail.length}/${distRuns.length}`);
+if (mainTest.length) {
+  console.log(`\n5. 测试通道（spr test，共 ${mainTest.length} 次调用，失败 ${mainTestFail.length} 次）`);
+  console.log(`   - steps 批处理占比：${pct(testSteps, mainTest.length)}，检出 JS 报错 ${testJsErrs} 条 / 失败网络请求 ${testNetErrs} 个`);
 }

@@ -113,7 +113,22 @@
         text: textual ? new TextDecoder().decode(buf.slice(0, RESPONSE_MAX)) : "", truncated: textual && buf.byteLength > RESPONSE_MAX,
       };
     } catch (e) {
-      return { ok: false, error: e && e.name === "AbortError" ? `请求超时（${Math.round(limit / 1000)} 秒）` : String((e && e.message) || e) };
+      if (e && e.name === "AbortError") return { ok: false, error: `请求超时（${Math.round(limit / 1000)} 秒）` };
+      const msg = String((e && e.message) || e);
+      // 跨域 SSO 302 跳转在 fetch(redirect:"follow") 下会被 CORS 吞成 Failed to fetch：做一次无副作用的 redirect:"manual" 探针识别
+      let authRedirect = false;
+      if (/Failed to fetch|NetworkError/i.test(msg)) {
+        const probeCtl = new AbortController();
+        const probeTimer = setTimeout(() => probeCtl.abort(), 3000);
+        try {
+          const isRead = req.method === "GET" || req.method === "HEAD";
+          const probeUrl = isRead ? req.url : new URL("/", req.url).href;
+          const probeMethod = isRead ? req.method : "HEAD";
+          const pr = await T.origFetch.call(window, probeUrl, { method: probeMethod, credentials: "include", redirect: "manual", signal: probeCtl.signal });
+          if (pr.type === "opaqueredirect" || (pr.status >= 300 && pr.status < 400)) authRedirect = true;
+        } catch {} finally { clearTimeout(probeTimer); }
+      }
+      return { ok: false, error: msg, ...(authRedirect ? { authRedirect: true } : {}) };
     } finally {
       clearTimeout(timer);
     }

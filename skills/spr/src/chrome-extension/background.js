@@ -170,8 +170,7 @@ async function openTab({ url } = {}) {
     await putTabInGroup(id, windowId, g);
     return id;
   });
-  await chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
-  await chrome.tabs.update(tabId, { url: "about:blank" });
+  await chrome.tabs.update(tabId, { autoDiscardable: false, url: "about:blank" }).catch(() => chrome.tabs.update(tabId, { url: "about:blank" }));
   await waitUrl(tabId, "about:blank");
   await ensureRendering(tabId);
   if (url) await chrome.tabs.update(tabId, { url });
@@ -242,6 +241,8 @@ async function handleHostMessage(msg) {
   }
 }
 
+const ERROR_PAGE_RE = /showing error page|chrome-error:|Cannot access contents of url/i;
+
 // 等页面“可用”而不是“加载完”：导航提交后文档不再是 loading（interactive 即可）。
 // 不等 status:complete——它要等所有子资源，页面带被墙的统计脚本就一直不来。上限 ms 只是兜底。
 async function waitReady(tabId, target, ms) {
@@ -256,10 +257,23 @@ async function waitReady(tabId, target, ms) {
       try { tab = await chrome.tabs.get(tabId); } catch { return false; }
       const committed = loading || tab.url === target || Date.now() - t0 > 800;
       if (!committed) continue;
+      if (/^chrome-error:/i.test(tab.url || "")) {
+        throw new Error(`页面加载失败（浏览器错误页，可能是网络不可达、DNS 失败、连接被拒或证书错误）：${target || tab.url}`);
+      }
       try {
         const [r] = await chrome.scripting.executeScript({ target: { tabId }, func: () => document.readyState });
         if (r && (r.result === "interactive" || r.result === "complete")) return true;
-      } catch { /* 正在导航，页面还不能执行脚本 */ }
+      } catch (e) {
+        const msg = String(e?.message || e || "");
+        if (ERROR_PAGE_RE.test(msg)) {
+          let latest = tab;
+          try { latest = await chrome.tabs.get(tabId); } catch {}
+          if (latest.status === "complete") {
+            throw new Error(`页面加载失败（浏览器错误页，可能是网络不可达、DNS 失败、连接被拒或证书错误）：${target || latest.url || ""}`);
+          }
+        }
+        /* 正在导航，页面还不能执行脚本 */
+      }
     }
     return false;
   } finally { chrome.tabs.onUpdated.removeListener(onUpdated); }
@@ -299,7 +313,12 @@ async function runOp(name, args) {
       await ensureRendering(args.tabId);
       const before = (await chrome.tabs.get(args.tabId)).url;
       const wait = waitReady(args.tabId, null, args.waitMs);
-      await chrome.scripting.executeScript({ target: { tabId: args.tabId }, func: (dir) => (dir === "back" ? history.back() : history.forward()), args: [args.dir] });
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: args.tabId }, func: (dir) => (dir === "back" ? history.back() : history.forward()), args: [args.dir] });
+      } catch (e) {
+        wait.catch(() => {});
+        throw e;
+      }
       const loaded = await wait;
       const tab = await chrome.tabs.get(args.tabId);
       if (tab.url === before) throw new Error(`history：没有可以${args.dir === "back" ? "后退" : "前进"}的页面`);
@@ -309,7 +328,12 @@ async function runOp(name, args) {
       mustBeAgent(args.tabId);
       await ensureRendering(args.tabId);
       const wait = args.wait ? waitReady(args.tabId, args.url, args.waitMs) : null;
-      await chrome.tabs.update(args.tabId, { url: args.url });
+      try {
+        await chrome.tabs.update(args.tabId, { url: args.url });
+      } catch (e) {
+        wait?.catch(() => {});
+        throw e;
+      }
       const loaded = wait ? await wait : undefined;
       const tab = await chrome.tabs.get(args.tabId);
       return { url: tab.url || "", title: tab.title || "", loaded };

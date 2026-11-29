@@ -200,6 +200,22 @@ export class Ingestor {
       }
       case "snap": return this.snap(msg, page);
       case "doc": return this.doc(msg, page);
+      case "console": {
+        const text = (str(msg.text) ?? "").slice(0, 600);
+        if (!text) return;
+        const rawUrl = str(msg.url);
+        const url = rawUrl ? this.sanitizer.url(rawUrl).bareUrl : undefined;
+        const line = num(msg.line);
+        return void this.emit(pageSite, msg, {
+          type: "console",
+          src: "page",
+          kind: str(msg.level) ?? "error",
+          error: text,
+          ...(url ? { url } : {}),
+          ...(line !== undefined ? { line } : {}),
+          ...(page ? { page } : {}),
+        });
+      }
       case "tab": {
         const site = siteOfUrl(str(msg.url)) || pageSite;
         return void this.emit(site, msg, { type: "tab", src: "page", via: str(msg.ev) ?? "tab", url: this.bare(str(msg.url) ?? "") });
@@ -326,11 +342,14 @@ export class Ingestor {
       this.raw.put(msg.tab, rid, { win, doc: docOf(rid), endpoint, method, url: rawUrl, headers: reqHeadersRaw ?? {}, body: rawReqBody ?? null, page: rawPage, t: msg.t });
     }
 
-    // 响应体：非噪声、有内容的都写；失败的请求只留小响应体（够看出错在哪）。页面脚本没读的，用它带来的原因（bodySkip）
+    // 响应体：非噪声、有内容的都写；test 窗口跳过正常响应体（仅保留失败请求的小响应体供排障）；失败的请求只留小响应体（够看出错在哪）。
+    const winKind = this.log.kindOf(win);
+    const isFailedNet = Boolean(msg.err) || (status !== undefined && status >= 400);
     let responseBodyPath: string | undefined;
     let text: string | undefined;
     let bodyOmitted: string | undefined;
     if (rawBody === undefined) bodyOmitted = msg.err ? "error" : str(msg.bodySkip) ?? "no-body";
+    else if (winKind === "test" && !isFailedNet) bodyOmitted = "test-skip";
     else if (!shouldStoreBody({ noise, status, body: rawBody })) bodyOmitted = noise ? "noise" : "large-error";
     else {
       text = responseText(this.sanitizer, rawBody, ct);
@@ -360,7 +379,7 @@ export class Ingestor {
     const rel = this.log.putFile(win, `${stem}.json`, JSON.stringify(file, null, 2));
     const row: Row = {
       seq, t: msg.t, win, site, src, tab: msg.tab, ...(msg.frame ? { frame: msg.frame } : {}), type: "request", requestType: via, method, url: url.bareUrl,
-      ...(page ? { page } : {}), ...(status !== undefined ? { status } : {}), ...(num(msg.size) !== undefined || rawBody !== undefined ? { size: num(msg.size) ?? rawBody?.length } : {}),
+      ...(page ? { page } : {}), ...(status !== undefined ? { status } : {}), ...(str(msg.err) ? { error: str(msg.err) } : {}), ...(num(msg.size) !== undefined || rawBody !== undefined ? { size: num(msg.size) ?? rawBody?.length } : {}),
       endpoint, ...(noise ? { noise: 1 as const } : {}), ...(maybeTelemetry ? { maybeTelemetry: 1 as const } : {}), ...(cause ? { cause: cause.seq, causeDt } : {}), phase, file: rel,
     };
     this.log.append(row);
@@ -383,24 +402,26 @@ export class Ingestor {
   }
 
   private snap(msg: PageMsg, page: string | undefined): void {
+    const win = this.winOf(msg.tab);
+    if (this.log.kindOf(win) === "test") return;
     const text = JSON.stringify(msg.snap ?? {}, null, 1);
     const s = (msg.snap ?? {}) as { title?: string; interactiveVisible?: number; interactiveTotal?: number; why?: string };
     const site = this.siteFor(siteOfUrl(str(msg.page)), msg.tab);
     const seq = this.log.reserve();
-    const win = this.winOf(msg.tab);
     const rel = this.log.putBody(win, `pages/${String(seq).padStart(6, "0")}-snap-${pageSlug(str(msg.page) ?? "")}.json`, text, hashText(text));
     this.log.append({ seq, t: msg.t, win, site, src: "agent", tab: msg.tab, type: "snap", kind: str(s.why) ?? "snap", target: `"${String(s.title ?? "").slice(0, 40)}" ${s.interactiveVisible ?? 0}/${s.interactiveTotal ?? 0}`, size: text.length, ...(page ? { page } : {}), file: rel });
   }
 
   /** 主文档渲染后的 HTML（输入框和 meta 里的秘密换成别名，sanitizer.html），内容相同的只存一份。 */
   private doc(msg: PageMsg, page: string | undefined): void {
+    const win = this.winOf(msg.tab);
+    if (this.log.kindOf(win) === "test") return;
     const rawHtml = str(msg.html);
     if (!rawHtml) return;
     const html = this.sanitizer.html(rawHtml);
     const url = str(msg.url) ?? "";
     const site = this.siteFor(siteOfUrl(url) || siteOfUrl(str(msg.page)), msg.tab);
     const seq = this.log.reserve();
-    const win = this.winOf(msg.tab);
     const rel = this.log.putBody(win, `pages/${String(seq).padStart(6, "0")}-doc-${pageSlug(url)}.html`, html, hashText(html));
     this.log.append({ seq, t: msg.t, win, site, src: "agent", tab: msg.tab, type: "doc", url: this.sanitizer.url(url).bareUrl, size: html.length, ...(page ? { page } : {}), file: rel });
   }

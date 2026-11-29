@@ -59,3 +59,6 @@ export const GOTO_WAIT_MS = 15_000;
 export const WAIT_REQUEST_MS = 15_000;
 /** 标签页这么久没有操作就解除调试器附着：页面不再渲染、被冻结，不吃 CPU；没有附着时「正在调试此浏览器」的横幅也会消失。下次操作自动重新附着（解冻几十毫秒）。 */
 export const TAB_IDLE_MS = 20_000;
+/** 纯 HTTP request() 暖页（robots.txt，从未 navigate 业务页）跨 run 复用池的存活时间与最大数量。 */
+export const FETCH_POOL_TTL_MS = 60_000;
+export const FETCH_POOL_MAX = 8;

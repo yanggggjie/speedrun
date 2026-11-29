@@ -7,7 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { DebugWindows } from "../debug/windows.ts";
 import { Session } from "../browser/host.ts";
-import { actionSummary } from "../run/actions.ts";
+import { actionSummary, duplicateActions, resolveAction } from "../run/actions.ts";
+import { parseUrl } from "../utils/url.ts";
 import { runCommand, type Ctx } from "./index.ts";
 import { parseComputer } from "./debug.ts";
 import { EndpointIndex } from "../record/endpoints.ts";
@@ -36,11 +37,16 @@ assert.match(bad(["key", "Enter"], { repeat: "101" }), /--repeat/);
 assert.match(bad(["left_click", "1", "2"], { modifiers: "hyper" }), /不认识的修饰键/);
 assert.match(bad(["zoom", "100", "100", "50", "50"]), /左上角和右下角/);
 assert.match(bad(["wait", "30"]), /最多 10 秒/);
+assert.ok(!bad(["wait", "30"]).includes("坐标取自截图"), "wait 用法报错不拼无关的坐标说明");
+assert.ok(!bad(["type"]).includes("坐标取自截图"), "type 用法报错不拼无关的坐标说明");
 assert.match(bad(["click", "1", "2"]), /computer 的 action 是/);
+assert.equal(parseUrl("blob:https://example.com/abc-123").bareUrl, "blob:https://example.com/abc-123", "blob URL 不双拼 origin+pathname");
 assert.deepEqual(ok(["left_click"], { ref: "ref_12" }), { action: "left_click", ref: "ref_12" });
+assert.deepEqual(ok(["left_click"], { find: "提交" }), { action: "left_click", find: "提交" });
 assert.deepEqual(ok(["left_click_drag"], { ref: "ref_1", to: "ref_2" }), { action: "left_click_drag", ref: "ref_1", toRef: "ref_2" });
 assert.deepEqual(ok(["scroll", "down", "2"], { ref: "ref_3" }), { action: "scroll", ref: "ref_3", direction: "down", amount: 2 });
-assert.match(bad(["left_click", "1", "2"], { ref: "ref_1" }), /二选一/);
+assert.match(bad(["left_click", "1", "2"], { ref: "ref_1" }), /--ref ref_N/);
+assert.match(bad(["left_click"], { ref: "ref_1", find: "提交" }), /二选一/);
 assert.match(bad(["left_click"], { ref: "e12" }), /--ref 要写成 ref_数字/);
 
 // ---- 假的 daemon 能力 ----
@@ -67,6 +73,15 @@ const host = {
       ingest.endCmd(ingest.beginCmd(20, Date.now(), "navigate", page, undefined, "x.com"), { detail: { ok: true } });
       ingest.handleBatch([net(Date.now(), { id: 1, rid: "p:1", url: "https://www.x.com/api/feed", body: "{\"items\":[]}", size: 12, at: 10 })]);
       return { url: page, title: "示例" };
+    }
+    if (name === "screenshot") {
+      return { data: Buffer.from("fakejpg").toString("base64"), mime: "image/jpeg", w: 800, h: 600, vw: 800, vh: 600 };
+    }
+    if (name === "get_page_text") {
+      return { url: page, title: "示例", source: "body", total: 10, text: "示例正文内容测试文本" };
+    }
+    if (name === "request") {
+      return { status: 200, ct: "application/json", size: 15, ms: 12, text: '{"items":[1,2]}', finalUrl: String(a.url), source: { from: [], copied: [], skipped: [], auth: [], authQuery: [] } };
     }
     if (name === "input") {
       const ref = ingest.beginCmd(20, Date.now(), String(a.action), "x", undefined, "x.com");
@@ -158,11 +173,33 @@ assert.match(ran.stdout, /已变成 verified：vote/);
 assert.match(ran.stdout, /已发出的非 GET 请求：\n  POST \/api\/answers\/:id\/voters ×1/);
 assert.match(ran.stdout, /页面触发的非 GET 请求：\n  POST \/ffs\/e ×2/);
 
-// spr run -e：内联代码里的秘密字面量在 invocations.jsonl 里被脱敏，普通代码可读
+// spr run -e：内联代码里的秘密字面量在 invocations.jsonl 里被脱敏，普通代码可读；--timeout 写在 -e 前也能正确记 name="-e"
 log.openWindow("inline-20261101-120100", "run", { action: "-e" });
 nextOutcome = { runWindow: "inline-20261101-120100", drafts: [] };
-const inlineRan = await run("run", "-e", `return action("vote", { token: "SUPERSECRET123456", id: "42" })`);
+const inlineRan = await run("run", "--timeout", "30", "-e", `return action("vote", { token: "SUPERSECRET123456", id: "42" })`);
 assert.equal(inlineRan.code, 0, inlineRan.stdout);
+
+// spr ls 与 INDEX.md：一跳拿到 action 名和参数签名；not-defined 附相似推荐
+const lsRes = await run("ls", "vote");
+assert.equal(lsRes.code, 0, lsRes.stdout);
+assert.match(lsRes.stdout, /x\.com \| vote \|/);
+assert.ok(fs.existsSync(path.join(log.dir, "INDEX.md")), "spr ls 生成 INDEX.md");
+const typoRes = await run("run", "votes");
+assert.equal(typoRes.code, 3);
+assert.match(typoRes.stdout, /相近 action/);
+assert.match(typoRes.stdout, /x\.com \| vote \|/);
+
+// 跨站重名 action 明确报歧义（不静默遮蔽），同时支持 <site>/<name> 精确指定
+const otherSite = path.join(log.dir, "y.com");
+fs.mkdirSync(otherSite, { recursive: true });
+fs.writeFileSync(path.join(otherSite, "vote.js"), `/**\n * @status verified\n */\n`);
+assert.deepEqual(duplicateActions(log.dir), [{ name: "vote", sites: ["x.com", "y.com"] }]);
+const ambig = await run("run", "vote");
+assert.equal(ambig.code, 3);
+assert.match(ambig.stdout, /重名 action「vote」/);
+const scoped = resolveAction(log.dir, "y.com/vote");
+assert.ok(scoped.ok && scoped.site === "y.com" && scoped.name === "vote", "支持 <site>/<name> 精确解析");
+fs.rmSync(otherSite, { recursive: true, force: true });
 
 // close 更新 meta.json 的 open: false 与 closedBy: "cmd"；遗留 open: true 的旧窗口由 closeStaleMeta 标为 restart
 await run("debug", "list");
@@ -171,6 +208,53 @@ assert.match(closed.stdout, /^ok 已关掉 flow 的 debug 窗口/);
 const closedMeta = log.readMeta(id)!;
 assert.equal(closedMeta.open, false);
 assert.equal(closedMeta.closedBy, "cmd");
+
+// spr debug <名> request：窗口未开时可直接首条发试探请求，自动落盘 requests/ 并弹未沉淀提示
+const probeReq = await run("debug", "api-probe", "request", "POST", "https://www.x.com/api/probe", "--json", '{"k":"v"}');
+assert.equal(probeReq.code, 0, probeReq.stdout);
+assert.match(probeReq.stdout, /^ok request POST https:\/\/www\.x\.com\/api\/probe → 200/);
+assert.match(probeReq.stdout, /未沉淀窗口：.*distiller\.md/, "debug request 自动进入未沉淀提示闭环");
+const probeWin = debug.of("api-probe")!;
+assert.ok(fs.readdirSync(path.join(log.winDir(probeWin.id), "requests")).some((f) => f.endsWith(".response.json")), "响应体写入窗口 requests/");
+await run("debug", "api-probe", "close");
+
+// spr test 一等测试通道：首步 navigate 的 steps 自动建窗 + text/screenshot + --close；永不弹未沉淀提示；汇报 JS 报错与失败请求；无报错无截图自动清盘
+const cleanTest = await run("test", "smoke-clean", "navigate", page, "--close");
+assert.equal(cleanTest.code, 0, cleanTest.stdout);
+assert.match(cleanTest.stdout, /^ok test 窗口已打开：smoke-clean/);
+assert.match(cleanTest.stdout, /健康：0 JS 报错，0 失败请求/);
+assert.match(cleanTest.stdout, /临时目录已自动清理/);
+assert.ok(!cleanTest.stdout.includes("未沉淀窗口"), "test 通道永不弹未沉淀提示");
+assert.equal(log.listWindows("test").length, 0, "无报错无截图的 test 窗口自动清盘");
+
+// 含 JS 报错、失败请求、以及 screenshot 的单轮 steps --close：自动汇报健康异常并保留现场目录
+const shotSteps = await run("test", "smoke-err", "steps", JSON.stringify([
+  { op: "navigate", url: page },
+  { op: "text" },
+  { op: "screenshot", label: "home" },
+]), "--close");
+assert.equal(shotSteps.code, 0, shotSteps.stdout);
+assert.match(shotSteps.stdout, /ok steps 完成 3\/3 步/);
+assert.match(shotSteps.stdout, /示例正文内容测试文本/);
+assert.match(shotSteps.stdout, /screenshots\/.*step-3-home\.jpg/);
+assert.match(shotSteps.stdout, /保留现场目录/);
+assert.ok(!shotSteps.stdout.includes("未沉淀窗口"));
+assert.equal(log.listWindows("test").length, 1, "含截图的 test 窗口保留现场目录供读取截图");
+
+// 注入一条 console error 和一条 500 请求验证健康汇报
+const errNav = await run("test", "err-check", "navigate", page);
+assert.equal(errNav.code, 0, errNav.stdout);
+const errWin = debug.of("err-check", "test")!;
+ingest.handleBatch([
+  { k: "console", t: Date.now(), tab: 20, page, level: "exception", text: "TypeError: boom", url: page, line: 42 },
+  net(Date.now(), { id: 999, rid: "p:999", url: "https://www.x.com/api/broken", status: 500, body: "err", size: 3 }),
+]);
+const errStep = await run("test", "err-check", "computer", "wait", "0.1");
+assert.match(errStep.stdout, /1 条 JS 报错，1 个失败请求/);
+assert.match(errStep.stdout, /TypeError: boom/);
+assert.match(errStep.stdout, /GET https:\/\/www\.x\.com\/api\/broken → HTTP 500/);
+await run("test", "err-check", "close");
+assert.ok(fs.existsSync(log.winDir(errWin.id)), "含 JS/网络报错的 test 窗口保留现场目录");
 
 log.openWindow("orphan-20261101-090000", "debug", { id: "orphan-20261101-090000", open: true });
 debug.closeStaleMeta();

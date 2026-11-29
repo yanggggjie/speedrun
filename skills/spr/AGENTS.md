@@ -94,7 +94,7 @@ npm run verify:pack
    | `node skills/spr/setup.js`（build 变了） | 旧 daemon 退出；扩展重连后是新 build，`doctor` 全部通过 |
    | 手动 `rm session/sock` | 2 秒内旧 daemon 退出；下一条命令拉起新的 |
 
-6. 速度问题要用真实站点量（有统计脚本、被墙资源的页面最能暴露"等页面加载完"这类问题）：量 `spr debug <compose> navigate`、`spr run` 的耗时（新开 run 窗口的代价，尤其是 daemon 刚重启、request 要等页面先发请求才能抄头时）。
+6. 耗时问题按全局 AGENTS.md 第 2 节的实证工作流处理：先测 baseline（同一任务多次，记录原始 ms 与中位数），只改一个变量，同一任务重测，无效或证伪即撤回。金标准是端到端耗时，前提是任务通过；spr 自身的 `invocations.jsonl` 的 ms、`perf` 只用于归因，不替代端到端结果。
 
 日常 Chrome 里测试时日志含登录态内容，在 `~/.speedrun/debug-windows`、`~/.speedrun/run-windows`；测完删除测试用的窗口目录。
 
@@ -158,3 +158,9 @@ skills/spr/
 ## 4. 运行时架构
 
 运行时架构（命令入口、relay 与 daemon、扩展、窗口、录制、存储与安装）见同目录的 `ARCHITECTURE.md`。
+
+## 计划
+
+- 计划和未决写在仓内 `docs/plan/<主题>.md`，一份方案自带目标、方案、现状与未决，随代码提交。
+- 已上线或已废弃的：先把定下来的结论并进 `docs/` 正式文档，再把方案移到 `docs/plan/archive/`；默认不读 `archive/`。
+- 不用工具自带的 plan 目录（`.claude/plans`、`.codebuddy/plans`、`.agents/plans`、agy 的 `brain/`）。

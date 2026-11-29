@@ -1,4 +1,4 @@
-export const USAGE = "用法：spr run <action> [--参数 值] | spr run -e '<js>' [--timeout 秒] | spr debug <名> <工具> … | spr debug list | spr tabs | spr status | spr doctor | spr daemon restart；详情 spr --help";
+export const USAGE = "用法：spr run <action> [--参数 值] | spr run -e '<js>' [--timeout 秒] | spr debug <名> <工具> … | spr test <名> <工具> … | spr tabs | spr status | spr doctor | spr daemon restart；详情 spr --help";
 export type HandshakeStatus = "need-install" | "need-chrome" | "need-extension";
 export type RpcMethod = "ping" | "run";
 export type JsonRpcRequest = { jsonrpc: "2.0"; id: string; method: RpcMethod; params?: Record<string, unknown> };

@@ -5,10 +5,10 @@
 import * as path from "node:path";
 import { EXIT_TABLE, USAGE, handshakeStatusFromError, formatHandshakeStdout } from "../protocol.ts";
 import { LOG_LIMITS, MB } from "../utils/constants.ts";
-import { draftActions } from "../run/actions.ts";
+import { draftActions, formatActionLine, searchActions, syncActionIndex } from "../run/actions.ts";
 import { Output, type CallerInfo, type Ctx } from "./context.ts";
 import { InvocationLog } from "../record/invocations.ts";
-import { debugCommand } from "./debug.ts";
+import { debugCommand, testCommand } from "./debug.ts";
 import { RUN_USAGE, runCommand as runRun } from "./run.ts";
 
 export type { Ctx, CallerInfo } from "./context.ts";
@@ -17,11 +17,21 @@ export type { Ctx, CallerInfo } from "./context.ts";
 const STATUS_OF: Record<number, string> = { 0: "ok", 1: "fail", 2: "wait", 3: "usage" };
 
 function loggedName(argv: string[]): string | undefined {
-  const [cmd, arg1] = argv;
-  if (!arg1) return undefined;
-  if (cmd === "debug" && arg1 === "list") return undefined;
-  if (cmd === "run" && (arg1 === "-e" || arg1.startsWith("-e=") || arg1 === "--eval" || arg1.startsWith("--eval="))) return "-e";
-  return arg1.startsWith("-") ? undefined : arg1;
+  const [cmd, ...rest] = argv;
+  if (!rest.length) return undefined;
+  if ((cmd === "debug" || cmd === "test") && rest[0] === "list") return undefined;
+  if (cmd === "run") {
+    if (rest.some((a) => a === "-e" || a.startsWith("-e=") || a === "--eval" || a.startsWith("--eval="))) return "-e";
+    if (rest.some((a) => a === "-h" || a === "--help")) return undefined;
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i]!;
+      if (a === "--timeout") { i++; continue; }
+      if (a.startsWith("--timeout=")) continue;
+      if (!a.startsWith("-")) return a;
+    }
+    return undefined;
+  }
+  return rest[0]!.startsWith("-") ? undefined : rest[0];
 }
 
 /** 执行一条命令。argv 是 `spr` 后面的全部参数；signal：调用 spr 的进程退出了；cwd / caller：写入调用记录。 */
@@ -56,8 +66,10 @@ async function execute(argv: string[], ctx: Ctx, out: Output): Promise<{ stdout:
     switch (cmd) {
       case "tabs": if (args.length) out.usage(`spr tabs 不接受参数，收到：${args.join(" ")}`); else await tabsCommand(ctx, out); break;
       case "status": if (args.length) out.usage(`spr status 不接受参数，收到：${args.join(" ")}`); else statusCommand(ctx, out); break;
+      case "ls": case "list": lsCommand(args, ctx, out); break;
       case "run": await runRun(args, ctx, out); break;
       case "debug": await debugCommand(args, ctx, out); break;
+      case "test": await testCommand(args, ctx, out); break;
       case "--help": case "-h": case "help": out.line(`ok ${HELP}`); break;
       default: out.usage(cmd ? `不认识的命令 ${cmd}。${USAGE}` : USAGE);
     }
@@ -71,15 +83,32 @@ async function execute(argv: string[], ctx: Ctx, out: Output): Promise<{ stdout:
 
 /** spr --help：全部命令、退出码。和 SKILL.md 的命令表一致。 */
 const HELP = `speedrun 的命令（输出第一行是 ok / fail）
-  运行：
+  发现与运行：
+    spr ls [关键词]（一次查齐 action 名字与参数签名；完整索引见 ~/.speedrun/action/INDEX.md）
     ${RUN_USAGE}
-  探索与调试：
-    spr debug <名> navigate <网址|tab 号|back|forward>
-    spr debug <名> read_page | find "<查询>" | get_page_text | computer <action> … | form_input <ref> <值> | inspect … | trace …
+  探索与沉淀（三方站点工作流）：
+    spr debug <名> navigate <网址|tab 号|back|forward> | request [方法] <网址> [--json …]
+    spr debug <名> read_page | find "<查询>" | get_page_text | computer <action> … | form_input <ref|--find> <值> | steps '<JSON>' | inspect … | trace …
     spr debug <名> close；spr debug list
+  测试与验收（免沉淀、汇报 JS 报错与失败请求、关窗自动清盘）：
+    spr test <名> navigate <网址|tab 号> [--close] | steps '<JSON>' [--close] | computer … | form_input … | request …
+    spr test <名> close；spr test list
   其它：spr status | tabs | doctor [--json]；spr daemon restart
-  细节：spr debug --help；spr run --help
+  细节：spr debug --help；spr test --help；spr run --help
 ${EXIT_TABLE}`;
+
+function lsCommand(args: string[], ctx: Ctx, out: Output): void {
+  const indexFile = syncActionIndex(ctx.log.dir);
+  const query = args.join(" ").trim();
+  const list = searchActions(ctx.log.dir, query);
+  if (!list.length) {
+    out.line(`ok 没有匹配「${query}」的 action（索引：${indexFile}；直接 spr debug <名> navigate <网址>）`);
+    return;
+  }
+  const max = 40;
+  out.line(`ok ${list.length} 个 action${query ? `（匹配「${query}」）` : ""}${list.length > max ? `（只列前 ${max} 个，完整索引：${indexFile}）` : ""}`);
+  for (const a of list.slice(0, max)) out.line(`  ${formatActionLine(a)}`);
+}
 
 const TABS_MAX = 50;
 
@@ -97,7 +126,7 @@ function statusCommand(ctx: Ctx, out: Output): void {
   const mb = (n: number): string => (n / MB).toFixed(1);
   const d = ctx.daemon();
   out.line(`ok daemon 在运行（pid ${d.pid}），扩展${d.extension ? "已连接" : "未连接"}`);
-  out.line(`日志：debug 窗口 ${ctx.log.listWindows("debug").length} 个窗口，时间线和请求文件 ${mb(u.debug.light)}MB / ${LOG_LIMITS.totalLight / MB}MB，响应体、页面和截图 ${mb(u.debug.heavy)}MB / ${LOG_LIMITS.totalHeavy / MB}MB；run 窗口日志 ${ctx.log.listWindows("run").length} 个；最新编号 #${ctx.log.lastSeq()}`);
+  out.line(`日志：debug 窗口 ${ctx.log.listWindows("debug").length} 个窗口，时间线和请求文件 ${mb(u.debug.light)}MB / ${LOG_LIMITS.totalLight / MB}MB，响应体、页面和截图 ${mb(u.debug.heavy)}MB / ${LOG_LIMITS.totalHeavy / MB}MB；run 窗口日志 ${ctx.log.listWindows("run").length} 个；test 窗口现场 ${ctx.log.listWindows("test").length} 个；最新编号 #${ctx.log.lastSeq()}`);
   const drafts = draftActions(ctx.log.dir);
   if (drafts.length) out.line(`还没跑通的 draft（@status draft）：${drafts.map((t) => `${t.name}（${t.site ?? "unknown"}${t.write ? "，@write" : ""}）`).join("、")}；真跑成功一次就变成 verified；带 @write 的等用户真要做这件事时再跑，不用为了变成 verified 去真发`);
   out.line(`debug 窗口：spr debug list`);

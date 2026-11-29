@@ -7,13 +7,15 @@ export const DEBUG_MAX_OPS = 200;
 export const DEBUG_IDLE_MS = 30 * 60_000;
 
 export type ClosedReason = "cmd" | "idle" | "restart" | "tab-closed";
+export type DebugMode = "debug" | "test";
 
 /**
- * 一个 debug 窗口：按窗口名（<名>）查找，无需预先存在 action 文件；id 是窗口和日志目录的 key（<名>-<年月日>-<时分秒>）。
+ * 一个 debug 或 test 窗口：按窗口名（<名>）与 mode 查找，无需预先存在 action 文件；id 是窗口和日志目录的 key（<名>-<年月日>-<时分秒>）。
  * close、空闲太久、daemon 重启、扩展重连、标签组被关掉时关闭并更新 meta.json（open: false, closedBy）。
  */
 export type DebugWindow = {
   id: string;
+  mode: DebugMode;
   compose: string;
   site: string;
   url: string;
@@ -36,7 +38,10 @@ export type PageSignals = { canvas: boolean; api: string[]; dir: string; fresh: 
 export type DebugDeps = { log: WindowLog; host: Pick<RunHost, "op" | "end">; win: { isOpen(key: string, tabId?: number): boolean | Promise<boolean>; dispose(key: string): Promise<void> } };
 
 /** 窗口没开时给 agent 的说明。 */
-export const notOpen = (name: string): string => `${name} 的 debug 窗口没开（没打开过，或者 close、空闲 ${DEBUG_IDLE_MS / 60_000} 分钟、daemon 重启、扩展重连、标签页被关掉）：spr debug ${name} navigate <网址|tab 号> 打开`;
+export const notOpen = (name: string, mode: DebugMode = "debug"): string =>
+  `${name} 的 ${mode} 窗口没开（没打开过，或者 close、空闲 ${DEBUG_IDLE_MS / 60_000} 分钟、daemon 重启、扩展重连、标签页被关掉）：spr ${mode} ${name} navigate <网址|tab 号> 打开`;
+
+const slotKey = (name: string, mode: DebugMode): string => `${mode}:${name}`;
 
 /**
  * debug 窗口的登记：只记开着的窗口（和它的页面 Session）。关掉的从这里删掉，目录里的日志和 meta.json 保留。
@@ -54,11 +59,13 @@ export class DebugWindows {
 
   /** daemon 启动时把上次异常退出或重启遗留的 open: true 窗口收尾标为 restart，避免 meta.json 永远停在 open: true。 */
   closeStaleMeta(now = Date.now()): void {
-    for (const id of this.log.listWindows("debug")) {
-      if (this.map.has(id)) continue;
-      const meta = this.log.readMeta(id);
-      if (meta && meta.open === true) {
-        this.log.writeMeta(id, { ...meta, open: false, closedBy: "restart", closedAt: now });
+    for (const kind of ["debug", "test"] as const) {
+      for (const id of this.log.listWindows(kind)) {
+        if (this.map.has(id)) continue;
+        const meta = this.log.readMeta(id);
+        if (meta && meta.open === true) {
+          this.log.writeMeta(id, { ...meta, open: false, closedBy: "restart", closedAt: now });
+        }
       }
     }
   }
@@ -77,53 +84,71 @@ export class DebugWindows {
     this.names.clear();
   }
 
-  claim(name: string): boolean {
-    if (this.running.has(name)) return false;
-    this.running.add(name);
+  claim(name: string, mode: DebugMode = "debug"): boolean {
+    const k = slotKey(name, mode);
+    if (this.running.has(k)) return false;
+    this.running.add(k);
     return true;
   }
 
-  release(name: string): void { this.running.delete(name); }
+  release(name: string, mode: DebugMode = "debug"): void { this.running.delete(slotKey(name, mode)); }
 
-  /** 开一个新的 debug 窗口（登记、建目录、写 meta）。 */
-  create(info: { compose: string; site: string; url: string }, now = Date.now()): DebugWindow {
+  /** 开一个新的 debug 或 test 窗口（登记、建目录、写 meta）。 */
+  create(info: { compose: string; site: string; url: string; mode?: DebugMode }, now = Date.now()): DebugWindow {
+    const mode: DebugMode = info.mode ?? "debug";
     const id = this.log.freshName(info.compose, now);
-    const w: DebugWindow = { id, ...info, title: "", cursor: this.log.lastSeq(), ops: 0, open: false, createdAt: now, lastActive: now };
+    const w: DebugWindow = { id, mode, compose: info.compose, site: info.site, url: info.url, title: "", cursor: this.log.lastSeq(), ops: 0, open: false, createdAt: now, lastActive: now };
     this.map.set(id, w);
-    this.names.set(info.compose, id);
-    this.log.openWindow(id, "debug", w);
+    this.names.set(slotKey(info.compose, mode), id);
+    this.log.openWindow(id, mode, w);
     return w;
   }
 
   get(id: string): DebugWindow | undefined { return this.map.get(id); }
 
-  of(name: string): DebugWindow | undefined {
-    const id = this.names.get(name);
+  of(name: string, mode: DebugMode = "debug"): DebugWindow | undefined {
+    const id = this.names.get(slotKey(name, mode));
     return id === undefined ? undefined : this.map.get(id);
   }
 
   save(w: DebugWindow): void {
     const old = this.log.readMeta(w.id);
-    this.log.writeMeta(w.id, { ...(old ?? {}), ...w, kind: "debug" });
+    this.log.writeMeta(w.id, { ...(old ?? {}), ...w, kind: w.mode });
   }
 
-  forOp(name: string, counted = true): DebugWindow | { error: string; usage: boolean } {
-    const w = this.of(name);
-    if (!w) return { error: notOpen(name), usage: true };
+  forOp(name: string, counted = true, mode: DebugMode = "debug"): DebugWindow | { error: string; usage: boolean } {
+    const w = this.of(name, mode);
+    if (!w) return { error: notOpen(name, mode), usage: true };
     if (counted && w.ops >= DEBUG_MAX_OPS) {
-      return { error: `${name} 的 debug 窗口已经操作了 ${DEBUG_MAX_OPS} 次，多半在原地打转：先停下看清楚卡在哪。登录失效就按观察里的提示请用户登录；确实还要接着做，spr debug ${name} close 后重新 navigate`, usage: false };
+      return { error: `${name} 的 ${mode} 窗口已经操作了 ${DEBUG_MAX_OPS} 次，多半在原地打转：先停下看清楚卡在哪。登录失效就按观察里的提示请用户登录；确实还要接着做，spr ${mode} ${name} close 后重新 navigate`, usage: false };
     }
     return w;
   }
 
   session(id: string): Session | undefined { return this.sessions.get(id); }
 
+  /** 获取或创建 debug/test 窗口的 Session（不强行 navigate 页面，供 request / 首条 steps 直接建窗）。 */
+  async ensureSession(w: DebugWindow): Promise<Session> {
+    let sess = this.sessions.get(w.id);
+    if (sess) {
+      if (sess.tab !== undefined && !(await this.d.win.isOpen(w.id, sess.tab))) {
+        await this.close(w, "tab-closed");
+        throw new Error(notOpen(w.compose, w.mode));
+      }
+      return sess;
+    }
+    sess = new Session(w.id);
+    this.sessions.set(w.id, sess);
+    w.open = true;
+    return sess;
+  }
+
   async page(w: DebugWindow): Promise<{ sess: Session; opened?: { url: string; title: string } }> {
     let sess = this.sessions.get(w.id);
     if (sess) {
       if (sess.tab !== undefined && await this.d.win.isOpen(w.id, sess.tab)) return { sess };
       await this.close(w, "tab-closed");
-      throw new Error(notOpen(w.compose));
+      throw new Error(notOpen(w.compose, w.mode));
     }
     sess = new Session(w.id);
     this.sessions.set(w.id, sess);
@@ -134,7 +159,7 @@ export class DebugWindows {
     return { sess, opened: res };
   }
 
-  /** 扩展上报某标签页被关闭：若是当前 debug 窗口的主标签页，立即收尾 meta 与剩余子标签页。 */
+  /** 扩展上报某标签页被关闭：若是当前窗口的主标签页，立即收尾 meta 与剩余子标签页。 */
   onTabClosed(key: string, tabId: number): void {
     const w = this.map.get(key);
     const sess = this.sessions.get(key);
@@ -142,7 +167,7 @@ export class DebugWindows {
     void this.close(w, "tab-closed").catch(() => {});
   }
 
-  /** 关掉 speedrun 组，同步更新 meta.json（open: false, closedBy）；日志目录保留。 */
+  /** 关掉 speedrun 组，同步更新 meta.json（open: false, closedBy）；日志目录保留（test 窗口按需在命令层清盘）。 */
   async close(w: DebugWindow, reason: ClosedReason = "cmd"): Promise<void> {
     const sess = this.sessions.get(w.id);
     this.sessions.delete(w.id);
@@ -153,12 +178,16 @@ export class DebugWindows {
     w.closedAt = Date.now();
     this.save(w);
     this.map.delete(w.id);
-    if (this.names.get(w.compose) === w.id) this.names.delete(w.compose);
+    const sk = slotKey(w.compose, w.mode);
+    if (this.names.get(sk) === w.id) this.names.delete(sk);
   }
 
   opened(): DebugWindow[] { return [...this.map.values()].filter((w) => w.open); }
 
   idle(now = Date.now(), idleMs = DEBUG_IDLE_MS): DebugWindow[] { return this.opened().filter((w) => now - w.lastActive >= idleMs); }
 
-  list(): DebugWindow[] { return [...this.map.values()].reverse(); }
+  list(mode?: DebugMode): DebugWindow[] {
+    const all = [...this.map.values()].reverse();
+    return mode ? all.filter((w) => w.mode === mode) : all;
+  }
 }

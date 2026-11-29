@@ -85,4 +85,61 @@ await assert.rejects(win.acquire("https://c.com", K, { blank: true }), /已关�
 
 await win.dispose(K2);
 assert.equal(open.size, 0, "全部 dispose 后无残留 tab");
+
+// 纯 HTTP request() 暖页：同窗口并发单飞多路复用 + 跨 run 暖页池复用 + TTL 淘汰 + disposePool
+delayOpenMs = 20;
+const fetchWin = new AgentWindows(link as never, { tabIdleMs: 20_000, fetchPoolTtlMs: 30_000, fetchPoolMax: 4 });
+const FK1 = "fetch-1-20261101-120000";
+const FK2 = "fetch-2-20261101-120000";
+const openBefore = open.size;
+const [f1, f2, f3] = await Promise.all([
+  fetchWin.acquireFetch("https://api.example.com", FK1),
+  fetchWin.acquireFetch("https://api.example.com", FK1),
+  fetchWin.acquireFetch("https://api.example.com", FK1),
+]);
+assert.equal(f1.tabId, f2.tabId, "同窗口并发 request 共享同一个暖页 tab");
+assert.equal(f2.tabId, f3.tabId, "单飞去重：3 并发只开 1 个 tab");
+assert.equal(open.size - openBefore, 1, "只新开 1 个 robots.txt tab");
+assert.equal(fetchWin.winOf(f1.tabId), FK1);
+await fetchWin.dispose(FK1);
+assert.equal(open.has(f1.tabId), true, "dispose 后干净的 fetchOnly 暖页进入跨 run 池");
+assert.equal(fetchWin.winOf(f1.tabId), "user", "池中闲置暖页 winOf 返回 user，不写日志");
+assert.equal(fetchWin.isAgentTab(f1.tabId), true, "池中暖页仍属于 speedrun 管理的 tab");
+const f4 = await fetchWin.acquireFetch("https://api.example.com", FK2);
+assert.equal(f4.tabId, f1.tabId, "下一次 run 直接 0ms 认领跨 run 暖页");
+assert.equal(f4.reused, true);
+assert.equal(fetchWin.winOf(f4.tabId), FK2);
+await fetchWin.dispose(FK2);
+await fetchWin.idle(Date.now() + 60_000);
+assert.equal(open.has(f1.tabId), false, "暖页超过 TTL 自动关闭释放");
+await fetchWin.disposePool();
+assert.equal(open.size, 0, "全部清理无残留");
+
+// 暖页未就绪绝不静默返回：ping 超时或撞错误页时必须关掉半成品 tab 并抛错，不污染池
+let pingErr = "";
+const brokenLink = {
+  request: async (name: string, args: Record<string, unknown> = {}) => {
+    if (name === "openTab") {
+      const tabId = nextTab++;
+      open.set(tabId, String(args.url ?? "about:blank"));
+      return { tabId };
+    }
+    if (name === "closeTab") open.delete(Number(args.tabId));
+    if (name === "call" && args.fn === "ping" && pingErr) throw new Error(pingErr);
+    return {};
+  },
+};
+const strictWin = new AgentWindows(brokenLink as never, { warmWaitMs: 80 });
+pingErr = 'Cannot access contents of url "chrome-extension://test/"';
+await assert.rejects(strictWin.acquireFetch("https://slow.example.com", "slow-k"), /暖页 https:\/\/slow\.example\.com\/robots\.txt 未就绪/);
+assert.equal(open.size, 0, "超时未就绪的暖页必须立即关闭，不留孤儿");
+
+const tErr0 = Date.now();
+pingErr = "Frame with ID 0 is showing error page";
+const fastFailWin = new AgentWindows(brokenLink as never, { warmWaitMs: 5_000 });
+await assert.rejects(fastFailWin.acquireFetch("https://err.example.com", "err-k"), /showing error page/);
+assert.ok(Date.now() - tErr0 < 1_000, "撞浏览器错误页时应快失败，不干等完整超时");
+assert.equal(open.size, 0, "错误页暖 tab 必须立即关闭");
+assert.equal(fastFailWin.isWarmQuarantined("https://err.example.com"), true, "robots.txt 撞浏览器错误页后自动记入短期隔离");
+assert.equal(fastFailWin.isWarmQuarantined("https://err.example.com", Date.now() + 11 * 60_000), false, "隔离超过 TTL 后自动解除以允许恢复试探");
 console.log("window.selfcheck ok");

@@ -1,15 +1,20 @@
 import type { ExtensionLink } from "./extension.ts";
-import { TAB_IDLE_MS } from "../utils/constants.ts";
+import { FETCH_POOL_MAX, FETCH_POOL_TTL_MS, TAB_IDLE_MS } from "../utils/constants.ts";
 import { sleep } from "../utils/async.ts";
 
 type TabEntry = {
-  scope: WindowScope;
+  /** 所属作用域；在跨 run 暖页池里闲置时为 null（winOf 返回 user，不写日志）。 */
+  scope: WindowScope | null;
   origin: string | undefined;
   poolable: boolean;
+  /** 纯 HTTP request() 暖页（仅 robots.txt，从未 navigate 业务页）：同窗口内支持多路复用，run 结束后归还跨 run 暖页池。 */
+  fetchOnly: boolean;
   leased: boolean;
   ops: number;
   lastActive: number;
   detached: boolean;
+  /** 归还到跨 run 暖页池的时间（仅 scope === null 时有值）。 */
+  pooledAt?: number;
 };
 
 /** 单个 agent 窗口（一次 run 或一个 debug 窗口）的作用域：持有统一的关闭信号与状态。 */
@@ -51,12 +56,22 @@ export class AgentWindows {
   private readonly scopes = new Map<string, WindowScope>();
   private readonly closedKeys = new Set<string>();
   private readonly tabs = new Map<number, TabEntry>();
+  /** 同窗口同 origin 的单飞开暖页去重：并发 10 个 request() 只开 1 个 robots.txt 标签页。 */
+  private readonly openingFetch = new Map<string, Promise<number>>();
+  /** 确定性不可用 robots.txt 暖页的内存隔离表（origin → 过期时间戳），不落盘，TTL 到期后自动恢复试探。 */
+  private readonly badWarmOrigins = new Map<string, number>();
   private idler: ReturnType<typeof setInterval> | undefined;
   private readonly tabIdleMs: number;
+  private readonly fetchPoolTtlMs: number;
+  private readonly fetchPoolMax: number;
+  private readonly warmWaitMs: number;
 
-  constructor(link: Pick<ExtensionLink, "request">, opts: { tabIdleMs?: number } = {}) {
+  constructor(link: Pick<ExtensionLink, "request">, opts: { tabIdleMs?: number; fetchPoolTtlMs?: number; fetchPoolMax?: number; warmWaitMs?: number } = {}) {
     this.link = link;
     this.tabIdleMs = opts.tabIdleMs ?? TAB_IDLE_MS;
+    this.fetchPoolTtlMs = opts.fetchPoolTtlMs ?? FETCH_POOL_TTL_MS;
+    this.fetchPoolMax = opts.fetchPoolMax ?? FETCH_POOL_MAX;
+    this.warmWaitMs = opts.warmWaitMs ?? 12_000;
   }
 
   private scopeOf(key: string): WindowScope {
@@ -74,21 +89,22 @@ export class AgentWindows {
 
   isAgentTab(tab: number): boolean { return this.tabs.has(tab); }
 
-  /** 标签页所在的窗口（debug 窗口的 id、run 窗口的名字）；不在管理表里的就是用户自己的 user。 */
+  /** 标签页所在的窗口（debug 窗口的 id、run 窗口的名字）；池中闲置或不在管理表里的返回 user（不写日志）。 */
   winOf(tab: number): string {
     const e = this.tabs.get(tab);
-    return e && !e.scope.closed ? e.scope.key : "user";
+    return e && e.scope && !e.scope.closed ? e.scope.key : "user";
   }
 
   /** 页面自己开出来的子标签页：只要 opener 属于某个活跃窗口，就归入同一 WindowScope。 */
   adopt(tab: number, opener: number | undefined): void {
     if (opener === undefined || this.tabs.has(tab)) return;
     const parent = this.tabs.get(opener);
-    if (!parent || parent.scope.closed) return;
+    if (!parent || !parent.scope || parent.scope.closed) return;
     this.tabs.set(tab, {
       scope: parent.scope,
       origin: undefined,
       poolable: false,
+      fetchOnly: false,
       leased: false,
       ops: 0,
       lastActive: Date.now(),
@@ -112,12 +128,71 @@ export class AgentWindows {
     return false;
   }
 
-  /** 拿一个标签页：有同源空闲池 tab 直接复用；否则新开空白页（blank: true）或 origin/robots.txt 暖页（blank: false）。 */
+  isWarmQuarantined(origin: string, now = Date.now()): boolean {
+    const until = this.badWarmOrigins.get(origin);
+    if (until === undefined) return false;
+    if (now >= until) { this.badWarmOrigins.delete(origin); return false; }
+    return true;
+  }
+
+  quarantineWarm(origin: string, ttlMs = 10 * 60_000): void {
+    this.badWarmOrigins.set(origin, Date.now() + ttlMs);
+  }
+
+  /**
+   * 拿一个纯 HTTP request() 暖页（origin/robots.txt）：
+   * 1. 同窗口已有同源 fetchOnly 暖页 → 直接多路复用（并发 10 个子调用共享 1 个 tab，0ms）；
+   * 2. 同窗口同源正在开暖页 → 单飞复用同一个 Promise；
+   * 3. 跨 run 暖页池里有干净的同源暖页 → 原子认领归入本窗口（0ms，零建 tab）；
+   * 4. 否则新开 1 个 robots.txt 暖页并等待脚本就位。
+   */
+  async acquireFetch(origin: string, key: string): Promise<{ tabId: number; reused: boolean }> {
+    const scope = this.scopeOf(key);
+    for (const [id, e] of this.tabs) {
+      if (e.scope === scope && e.fetchOnly && e.origin === origin) {
+        e.lastActive = Date.now();
+        e.detached = false;
+        this.arm();
+        return { tabId: id, reused: true };
+      }
+    }
+    const flightKey = `${key}\0${origin}`;
+    const inflight = this.openingFetch.get(flightKey);
+    if (inflight) {
+      const tabId = await raceAbort(inflight, scope.signal);
+      return { tabId, reused: true };
+    }
+    // 尝试从跨 run 暖页池原子认领（干净的 robots.txt 页，raw 已由上一次 run 清空）
+    const now = Date.now();
+    for (const [id, e] of this.tabs) {
+      if (e.scope === null && e.fetchOnly && e.origin === origin && (e.pooledAt === undefined || now - e.pooledAt < this.fetchPoolTtlMs)) {
+        e.scope = scope;
+        e.pooledAt = undefined;
+        e.lastActive = now;
+        e.detached = false;
+        this.arm();
+        return { tabId: id, reused: true };
+      }
+    }
+    const openP = (async () => {
+      const id = await this.openFreshTab(origin, key, scope, { blank: false, fetchOnly: true });
+      return id;
+    })();
+    this.openingFetch.set(flightKey, openP);
+    try {
+      const tabId = await openP;
+      return { tabId, reused: false };
+    } finally {
+      if (this.openingFetch.get(flightKey) === openP) this.openingFetch.delete(flightKey);
+    }
+  }
+
+  /** 拿一个独占页面标签页：有同源空闲池 tab 直接复用；否则新开空白页（blank: true）或 origin/robots.txt 暖页（blank: false）。 */
   async acquire(origin: string | undefined, key: string, opts: { blank?: boolean } = {}): Promise<number> {
     const scope = this.scopeOf(key);
     if (origin !== undefined) {
       for (const [id, e] of this.tabs) {
-        if (e.scope === scope && e.poolable && !e.leased && e.origin === origin) {
+        if (e.scope === scope && e.poolable && !e.fetchOnly && !e.leased && e.origin === origin) {
           e.leased = true;
           e.lastActive = Date.now();
           e.detached = false;
@@ -126,6 +201,10 @@ export class AgentWindows {
         }
       }
     }
+    return this.openFreshTab(origin, key, scope, { blank: opts.blank === true, fetchOnly: false });
+  }
+
+  private async openFreshTab(origin: string | undefined, key: string, scope: WindowScope, opts: { blank: boolean; fetchOnly: boolean }): Promise<number> {
     const warm = origin !== undefined && !opts.blank;
     const openArgs = warm ? { url: `${origin}/robots.txt` } : {};
     const openP = this.link.request("openTab", openArgs) as Promise<{ tabId: number }>;
@@ -143,29 +222,46 @@ export class AgentWindows {
       scope,
       origin: warm ? origin : undefined,
       poolable: true,
-      leased: true,
+      fetchOnly: opts.fetchOnly,
+      leased: !opts.fetchOnly,
       ops: 0,
       lastActive: Date.now(),
       detached: false,
     });
     this.arm();
     if (warm) {
-      await this.waitScript(res.tabId, 5000, scope.signal);
+      const ready = await this.waitScript(res.tabId, this.warmWaitMs, scope.signal);
       if (scope.closed || this.closedKeys.has(key)) {
         this.tabs.delete(res.tabId);
         void this.link.request("closeTab", { tabId: res.tabId }).catch(() => {});
         throw new Error(`窗口 ${key} 已关闭`);
       }
+      if (!ready.ok) {
+        this.tabs.delete(res.tabId);
+        void this.link.request("closeTab", { tabId: res.tabId }).catch(() => {});
+        if (/showing error page|chrome-error:/i.test(ready.error ?? "")) this.quarantineWarm(origin);
+        throw new Error(`暖页 ${origin}/robots.txt 未就绪：${ready.error || "页面脚本未在超时内注入"}`);
+      }
     }
     return res.tabId;
   }
 
-  /** 暖页面只要页面脚本就位就行（几十毫秒），不等页面加载完。 */
-  private async waitScript(tab: number, ms = 5000, signal?: AbortSignal): Promise<void> {
-    const deadline = Date.now() + ms;
+  /** 暖页面只要页面脚本就位就行（几十毫秒），不等页面加载完。前 200ms 密轮询以压低冷启等待；遇浏览器错误页立即快失败，绝不静默返回未就绪的 about:blank tab。 */
+  private async waitScript(tab: number, ms = 12_000, signal?: AbortSignal): Promise<{ ok: boolean; error?: string }> {
+    const t0 = Date.now();
+    const deadline = t0 + ms;
+    let lastErr = "";
     while (Date.now() < deadline && !signal?.aborted) {
-      try { await this.link.request("call", { tabId: tab, fn: "ping", args: [] }); return; } catch { await sleep(60); }
+      try {
+        await this.link.request("call", { tabId: tab, fn: "ping", args: [] });
+        return { ok: true };
+      } catch (e) {
+        lastErr = e instanceof Error ? e.message : String(e);
+        if (/showing error page|chrome-error:/i.test(lastErr)) return { ok: false, error: lastErr };
+        await sleep(Date.now() - t0 < 200 ? 20 : 50);
+      }
     }
+    return { ok: false, error: lastErr || `等待暖页超时（${Math.round(ms / 1000)}s）` };
   }
 
   /** 标签页导航到别的站点之后，池里记的 origin 要跟着改。 */
@@ -179,7 +275,7 @@ export class AgentWindows {
   /** 在这个标签页上做一次操作：期间该标签页不算闲置。返回结束时调用的函数。 */
   busy(tab: number): () => void {
     const e = this.tabs.get(tab);
-    if (!e || e.scope.closed) return () => {};
+    if (!e || (e.scope && e.scope.closed)) return () => {};
     e.ops++;
     e.lastActive = Date.now();
     e.detached = false;
@@ -188,16 +284,35 @@ export class AgentWindows {
     return () => { if (done) return; done = true; e.ops = Math.max(0, e.ops - 1); e.lastActive = Date.now(); };
   }
 
-  /** 单个标签页闲置超过 tabIdleMs 就解除调试器附着（扩展在下次操作时自动重新附着）。 */
+  /** 单个标签页闲置超过 tabIdleMs 就解除调试器附着；跨 run 暖页池超 TTL 的直接关闭，让空组自动消失。 */
   async idle(now = Date.now()): Promise<number> {
     let n = 0;
+    const expired: number[] = [];
     for (const [tabId, e] of [...this.tabs]) {
-      if (e.scope.closed || e.detached || e.ops > 0 || now - e.lastActive < this.tabIdleMs) continue;
+      if (e.scope === null) {
+        if (e.pooledAt !== undefined && now - e.pooledAt >= this.fetchPoolTtlMs) {
+          this.tabs.delete(tabId);
+          expired.push(tabId);
+          continue;
+        }
+      } else if (e.scope.closed) {
+        continue;
+      }
+      if (e.detached || e.ops > 0 || now - e.lastActive < this.tabIdleMs) continue;
       e.detached = true;
       await this.link.request("idleTab", { tabId }).catch(() => {});
       n++;
     }
+    if (expired.length) await Promise.all(expired.map((tabId) => this.link.request("closeTab", { tabId }).catch(() => {})));
+    if (this.tabs.size === 0 && this.idler) { clearInterval(this.idler); this.idler = undefined; }
     return n;
+  }
+
+  /** 主动驱逐指定标签页（如失效的 fetchOnly 暖页），立即关闭并不再归还跨 run 暖页池。 */
+  async evictTab(tab: number): Promise<void> {
+    if (!this.tabs.has(tab)) return;
+    this.removeTab(tab);
+    await this.link.request("closeTab", { tabId: tab }).catch(() => {});
   }
 
   async close(tab: number): Promise<void> {
@@ -210,7 +325,20 @@ export class AgentWindows {
   onClosed(fn: (key: string) => void): void { this.closedListeners.add(fn); }
   private closed(key: string): void { for (const fn of this.closedListeners) { try { fn(key); } catch { /* 收尾出错不影响关窗口 */ } } }
 
-  /** 关掉一个 key 作用域下的全部标签页，并中止所有在途操作。 */
+  /** 关掉跨 run 暖页池里所有闲置暖页（daemon 退出时调用，不留空组）。 */
+  async disposePool(): Promise<void> {
+    const ids: number[] = [];
+    for (const [id, e] of this.tabs) {
+      if (e.scope === null) {
+        ids.push(id);
+        this.tabs.delete(id);
+      }
+    }
+    if (this.tabs.size === 0 && this.idler) { clearInterval(this.idler); this.idler = undefined; }
+    await Promise.all(ids.map((tabId) => this.link.request("closeTab", { tabId }).catch(() => {})));
+  }
+
+  /** 关掉一个 key 作用域下的全部页面标签页，并中止所有在途操作；干净的纯 fetchOnly 暖页按 TTL/上限归还暖页池。 */
   async dispose(key: string): Promise<void> {
     this.closedKeys.add(key);
     if (this.closedKeys.size > 500) this.closedKeys.delete(this.closedKeys.values().next().value!);
@@ -220,15 +348,34 @@ export class AgentWindows {
       this.scopes.delete(key);
     }
     this.closed(key);
-    const ids: number[] = [];
+    const toClose: number[] = [];
+    const now = Date.now();
+    // 已有池中同 origin 集合，确保每个 origin 至多保留 1 个暖页
+    const pooledOrigins = new Set<string>();
+    for (const e of this.tabs.values()) if (e.scope === null && e.origin) pooledOrigins.add(e.origin);
     for (const [id, e] of this.tabs) {
-      if (e.scope.key === key) {
-        ids.push(id);
+      if (e.scope?.key !== key) continue;
+      if (e.fetchOnly && e.origin && this.fetchPoolTtlMs > 0 && this.fetchPoolMax > 0 && !pooledOrigins.has(e.origin)) {
+        e.scope = null;
+        e.leased = false;
+        e.ops = 0;
+        e.pooledAt = now;
+        e.lastActive = now;
+        pooledOrigins.add(e.origin);
+      } else {
+        toClose.push(id);
         this.tabs.delete(id);
       }
     }
+    // 超过暖页池上限时淘汰最旧的池化暖页
+    const pooled = [...this.tabs.entries()].filter(([, e]) => e.scope === null).sort((a, b) => (a[1].pooledAt ?? 0) - (b[1].pooledAt ?? 0));
+    while (pooled.length > this.fetchPoolMax) {
+      const [oldId] = pooled.shift()!;
+      this.tabs.delete(oldId);
+      toClose.push(oldId);
+    }
     if (this.tabs.size === 0 && this.idler) { clearInterval(this.idler); this.idler = undefined; }
-    await Promise.all(ids.map((tabId) => this.link.request("closeTab", { tabId }).catch(() => {})));
+    await Promise.all(toClose.map((tabId) => this.link.request("closeTab", { tabId }).catch(() => {})));
   }
 
   private arm(): void {
@@ -243,11 +390,12 @@ export class AgentWindows {
 
   /** 链路断开或 daemon 退出时调用。 */
   forget(): void {
-    const keys = new Set<string>([...this.scopes.keys(), ...[...this.tabs.values()].map((e) => e.scope.key)]);
+    const keys = new Set<string>([...this.scopes.keys(), ...[...this.tabs.values()].map((e) => e.scope?.key).filter((k): k is string => !!k)]);
     for (const scope of this.scopes.values()) scope.abort();
     for (const key of keys) this.closed(key);
     this.scopes.clear();
     this.tabs.clear();
+    this.openingFetch.clear();
     this.closedKeys.clear();
     if (this.idler) { clearInterval(this.idler); this.idler = undefined; }
   }

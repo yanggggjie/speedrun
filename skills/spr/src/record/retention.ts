@@ -28,6 +28,9 @@ export function enforce(log: WindowLog, hooks: RetentionHooks = {}, limits: Limi
   const runs = log.listWindows("run");
   for (const win of runs.slice(0, Math.max(0, runs.length - limits.runKeep))) { log.removeWindow(win); result.removedWindows++; }
 
+  const tests = log.listWindows("test").filter((w) => !isOpen(w));
+  for (const win of tests.slice(0, Math.max(0, tests.length - limits.runKeep))) { log.removeWindow(win); result.removedWindows++; }
+
   const closed = (): string[] => log.listWindows("debug").filter((w) => !isOpen(w));
   if (log.usage().debug.heavy > limits.totalHeavy) {
     const keep = hooks.protect?.() ?? new Set<string>();

@@ -26,6 +26,7 @@ debug 窗口在用户 Chrome 的折叠标签组里操作页面并自动录制请
 - 遇到登录页：点一下就能登录的自己点（点前点后 find / read_page 确认）；要账号密码、二维码、验证码的停下来请用户在 Chrome 里登录。
 - 工具和 Claude in Chrome 对齐（先 find / read_page 看结构拿 ref，不靠截图猜坐标）：
   - 看结构：\`${cmd} find "搜索框"\`、\`${cmd} read_page --filter interactive\`、\`${cmd} get_page_text\`
+  - 试探接口：\`${cmd} request [GET|POST] <网址> [--json '<JSON>'] [--header 'K: V'] [--auth '<JSON>']\`（带登录态直接发请求并自动写入 \`requests/\`，窗口没开时也可直接首条调用）
   - 操作：\`${cmd} computer left_click --ref ref_12\`（及 right_click / double_click / hover / left_click_drag / scroll / scroll_to / type / key / wait / screenshot / zoom）、\`${cmd} form_input ref_9 值\`、\`${cmd} navigate <网址|back|forward>\`
   - 页面接口：\`${cmd} inspect --path <对象>\`、\`${cmd} trace <函数路径…>\`
 - 写请求判断：页面发什么就真发什么。轻量可撤销的（点赞、收藏）直接做；删除、支付、下单、发布、改设置等不可撤销的先问用户。

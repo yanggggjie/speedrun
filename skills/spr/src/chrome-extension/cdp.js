@@ -88,6 +88,20 @@ chrome.debugger?.onEvent.addListener((source, method, params) => {
     onMessage(source.tabId, no, params.payload);
     return;
   }
+  if (method === "Runtime.exceptionThrown") {
+    const ex = params.exceptionDetails ?? {};
+    const text = String(ex.exception?.description || ex.text || "Uncaught exception").slice(0, 600);
+    const url = ex.url || ex.stackTrace?.callFrames?.[0]?.url || "";
+    const line = typeof ex.lineNumber === "number" ? ex.lineNumber + 1 : undefined;
+    report(source.tabId, { k: "console", level: "exception", text, ...(url ? { url } : {}), ...(line !== undefined ? { line } : {}) });
+    return;
+  }
+  if (method === "Runtime.consoleAPICalled" && (params.type === "error" || params.type === "assert")) {
+    const text = (params.args ?? []).map((a) => (a.value !== undefined ? String(a.value) : a.description || a.type || "")).filter(Boolean).join(" ").slice(0, 600);
+    const frame = params.stackTrace?.callFrames?.[0];
+    if (text) report(source.tabId, { k: "console", level: params.type, text, ...(frame?.url ? { url: frame.url } : {}), ...(typeof frame?.lineNumber === "number" ? { line: frame.lineNumber + 1 } : {}) });
+    return;
+  }
   // 页面脚本（page/dialogs.js）没接住的系统弹窗：马上关掉，否则它抢前台并卡住这个标签页。离开确认选离开（是 agent 要走），confirm、prompt 选取消
   if (method === "Page.javascriptDialogOpening") {
     void chrome.debugger.sendCommand(source, "Page.handleJavaScriptDialog", { accept: params.type === "beforeunload" || params.type === "alert" }).catch(() => {});

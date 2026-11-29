@@ -3,8 +3,8 @@
  * page 只在摄入时用（页面脚本触发的），写入时记为 agent。
  */
 export type Src = "agent" | "page";
-/** request 是 fetch / XHR / Worker 里的请求，socket 是 WebSocket 或事件流的摘要（一条连接累计的消息数），cmd 是 agent 的命令记录（每一步操作），doc 是主文档渲染后的 HTML，snap 是页面快照（a11y 是 read_page 的 a11y 树）。 */
-export type RowType = "request" | "socket" | "nav" | "doc" | "snap" | "cmd" | "tab";
+/** request 是 fetch / XHR / Worker 里的请求，socket 是 WebSocket 或事件流的摘要（一条连接累计的消息数），cmd 是 agent 的命令记录（每一步操作），doc 是主文档渲染后的 HTML，snap 是页面快照（a11y 是 read_page 的 a11y 树），console 是页面 JS 未捕获异常与 console.error。 */
+export type RowType = "request" | "socket" | "nav" | "doc" | "snap" | "cmd" | "tab" | "console";
 /** 请求发生的阶段：load 是页面刚加载（或单页应用刚路由）的那几秒，cmd 是 agent 的命令引发的，idle 是轮询、后台自发。 */
 export type Phase = "load" | "cmd" | "idle";
 
@@ -29,9 +29,10 @@ export type Row = {
   /** cmd / snap 的种类：left_click、form_input、scroll、key、navigate、request……；target 是元素的简短描述，如 button[Like]。 */
   kind?: string;
   target?: string;
-  /** cmd 的结果。 */
+  /** cmd / console 的结果与行号。 */
   ok?: boolean;
   error?: string;
+  line?: number;
   detail?: Record<string, unknown>;
   /** request：fetch / xhr。 */
   requestType?: string;

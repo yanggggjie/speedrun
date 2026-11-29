@@ -7,10 +7,13 @@ export type ParsedUrl = {
   query: Record<string, string>;
 };
 
-/** Parse http(s) URL; query values stored decoded. */
+/** Parse http(s) URL; query values stored decoded. Non-http(s) (e.g. blob:, data:) kept without double-joining origin+pathname. */
 export function parseUrl(raw: string): ParsedUrl {
   try {
     const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") {
+      return { bareUrl: raw.split(/[?#]/, 1)[0] ?? raw, query: {} };
+    }
     const query: Record<string, string> = {};
     for (const [key, value] of u.searchParams) query[key] = value;
     return { bareUrl: `${u.origin}${u.pathname}`, query };

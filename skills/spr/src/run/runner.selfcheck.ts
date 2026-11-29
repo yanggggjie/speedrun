@@ -173,4 +173,15 @@ const reqOnlyFail = await poolRunner.runAction("req-only-fail", {});
 assert.equal(reqOnlyFail.status, "failure");
 assert.equal(reqOnlyFail.hasNavigated, false, "未调 navigate 时 hasNavigated 为 false");
 
+// 裸箭头函数传入 -e：0ms 直接报 usage，不静默返回 null
+const arrowFail = await poolRunner.runInline(`async ({ request }) => { return await request({ url: "https://example.com" }); }`);
+assert.equal(arrowFail.status, "failure");
+assert.equal(arrowFail.code, "usage", "裸箭头函数直接拦截为 usage");
+
+// 单 sub-call timeoutMs 覆盖 + 超时保留已完成子调用摘要
+const subTo = await poolRunner.runInline(`const a = await action("nav-ok", { id: "fast" }); try { await action("nav-ok", { id: "slow" }, { timeoutMs: 15 }); } catch (e) { return { a, err: e.message }; }`);
+assert.equal(subTo.status, "success");
+assert.equal((subTo.result as { a: string; err: string }).a, "fast");
+assert.match((subTo.result as { err: string }).err, /超过/);
+
 console.log("runner selfcheck ok");

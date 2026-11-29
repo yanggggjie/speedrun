@@ -12,6 +12,7 @@ const link = {
     linkTimeouts.push({ name, timeoutMs });
     if (name === "goto") return { url: String(args.url), title: "t", loaded: true };
     if (name === "call") {
+      if (args.fn === "quiet") return { v: { settled: true, waitedMs: 1, d: "d", n: 0 } };
       const req = (args.args as Array<{ url: string; headers: Record<string, string> }>)[0]!;
       if (args.fn === "fetch") sent.push({ url: req.url, headers: req.headers });
       return { v: { ok: true, status: req.url.includes("denied") ? 403 : 200, ct: "application/json", size: 2, text: "{}", ms: 1 } };
@@ -21,7 +22,7 @@ const link = {
 };
 const win = { acquire: async () => 1, release: () => {}, busy: () => () => {}, moved: () => {} };
 const ingest = {
-  beginCmd: () => ({ seq: 1, seg: 1 }), endCmd: () => {}, flush: () => {},
+  beginCmd: () => ({ seq: 1, seg: 1 }), endCmd: () => {}, flush: () => {}, waitDelivered: async () => true,
   sanitizer: { url: (u: string) => ({ bareUrl: u.split("?")[0], query: {} }), body: (b: unknown) => b },
 };
 const host = new RunHost({ link, win, ingest, raw } as never);
@@ -110,4 +111,122 @@ assert.equal((await wHost.op(w, "waitEnd", { id: id2 }) as { text: string }).tex
 const { id: id3 } = await wHost.op(w, "waitStart", { endpoint: "POST /api/none" }) as { id: number };
 emit(req(w.key, "POST", "https://a.com/api/x", ""));
 await assert.rejects(wHost.op(w, "waitEnd", { id: id3, timeout: 50 }), /没等到 POST \/api\/none.*POST \/api\/x/, "超时报错并列出实际发出的请求");
+
+// 暖页框架级懒升级：robots.txt 缺 authRead Cookie / 撞跨域 SSO 302（authRedirect）时自动驱逐坏暖页并升到真实页重试；写请求不自动重发；落登录页明确报错
+{
+  const evicted: number[] = [];
+  const gotos: string[] = [];
+  let nextTab = 10;
+  let tabIsWarm = new Map<number, boolean>();
+  let forceLoginGoto = false;
+  const eLink = {
+    request: async (name: string, args: Record<string, unknown>) => {
+      if (name === "goto") {
+        const u = String(args.url);
+        gotos.push(u);
+        return { url: forceLoginGoto ? "https://passport.example.com/login" : u, title: "t", loaded: true };
+      }
+      if (name === "call") {
+        const tabId = Number(args.tabId);
+        const warm = tabIsWarm.get(tabId) === true;
+        if (args.fn === "quiet") return { v: { settled: true, waitedMs: 1, d: "d", n: 0 } };
+        if (args.fn === "authRead") return { v: { "q:xsrf": warm ? null : "REAL_XSRF_TOKEN" } };
+        if (args.fn === "fetch") {
+          const req = (args.args as Array<{ url: string; method: string }>)[0]!;
+          if (req.url.includes("sso-302") && warm) return { v: { ok: false, error: "Failed to fetch", authRedirect: true } };
+          if (req.url.includes("need-401") && warm) return { v: { ok: true, status: 401, ct: "application/json", size: 2, text: "{}", ms: 1 } };
+          return { v: { ok: true, status: 200, ct: "application/json", size: 9, text: '{"ok":1}', ms: 1 } };
+        }
+      }
+      return {};
+    },
+  };
+  const eWin = {
+    acquireFetch: async () => { const id = ++nextTab; tabIsWarm.set(id, true); return { tabId: id, reused: false }; },
+    acquire: async () => { const id = ++nextTab; tabIsWarm.set(id, false); return id; },
+    evictTab: async (id: number) => { evicted.push(id); },
+    release: () => {}, busy: () => () => {}, moved: () => {},
+  };
+  const eIngest = {
+    ...ingest,
+    waitDelivered: async () => true,
+    sanitizer: { ...ingest.sanitizer, register: () => {} },
+  };
+  const eHost = new RunHost({ link: eLink, win: eWin, ingest: eIngest, raw: new RawStore() } as never);
+
+  // 1) authRead 在 robots.txt 暖页缺 cookie → 驱逐旧暖页、升到 warmUrl、重读并成功
+  const sA = new Session("esc-a");
+  const rA = await eHost.op(sA, "request", { url: "https://doc.example.com/api/info", authQuery: { xsrf: "cookie:wedoc_xsrf" }, warmUrl: "https://doc.example.com/sheet/123" }) as { status: number };
+  assert.equal(rA.status, 200);
+  assert.equal(evicted.length, 1, "缺 Cookie 时驱逐旧 fetchOnly 暖页");
+  assert.equal(gotos.at(-1), "https://doc.example.com/sheet/123", "优先使用 action 指定的 warmUrl 升级");
+
+  // 2) GET 撞跨域 SSO 302（authRedirect）→ 驱逐旧暖页、升到 origin/ 续期并自动重试成功
+  const sB = new Session("esc-b");
+  const rB = await eHost.op(sB, "request", { url: "https://app.example.com/api/sso-302" }) as { status: number };
+  assert.equal(rB.status, 200);
+  assert.equal(gotos.at(-1), "https://app.example.com/", "未指定 warmUrl 时默认升级到 origin/");
+
+  // 3) 非 GET（无 retryOnAuth）撞 authRedirect → 续期但不自动重发写请求
+  const sC = new Session("esc-c");
+  await assert.rejects(
+    eHost.op(sC, "request", { url: "https://app.example.com/api/sso-302", method: "POST", json: { x: 1 } }),
+    /未自动重发/,
+    "非只读请求撞 SSO 跳转时只续期不自动重发",
+  );
+
+  // 4) 升级打开真实页后停在登录页 → 立即报错并给出 LOGIN_HINT
+  forceLoginGoto = true;
+  const sD = new Session("esc-d");
+  await assert.rejects(
+    eHost.op(sD, "request", { url: "https://app.example.com/api/need-401" }),
+    /需要登录（https:\/\/passport\.example\.com\/login）/,
+    "升级后落到登录页直接停下请用户登录",
+  );
+
+  // 5) 暖页打开失败（robots.txt 撞错误页/超时）或池中暖页 executeScript 报权限错 → 自动升级到真实页并重试成功
+  forceLoginGoto = false;
+  let failAcquireFetch = true;
+  const eLink2 = {
+    request: async (name: string, args: Record<string, unknown>) => {
+      if (name === "call" && args.fn === "fetch") {
+        const tabId = Number(args.tabId);
+        if (tabIsWarm.get(tabId) === true) {
+          throw new Error('Cannot access contents of url "chrome-extension://test/". Extension manifest must request permission to access this host.');
+        }
+      }
+      return eLink.request(name, args);
+    },
+  };
+  const quarantinedOrigins = new Set<string>();
+  let acquireFetchCalls = 0;
+  const eWin2 = {
+    ...eWin,
+    isWarmQuarantined: (origin: string) => quarantinedOrigins.has(origin),
+    quarantineWarm: (origin: string) => { quarantinedOrigins.add(origin); },
+    acquireFetch: async () => {
+      acquireFetchCalls++;
+      if (failAcquireFetch) throw new Error("暖页 https://err.example.com/robots.txt 未就绪：Frame with ID 0 is showing error page");
+      return eWin.acquireFetch();
+    },
+  };
+  const eHost2 = new RunHost({ link: eLink2, win: eWin2, ingest: eIngest, raw: new RawStore() } as never);
+  const sE = new Session("esc-e");
+  const rE = await eHost2.op(sE, "request", { url: "https://err.example.com/api/env" }) as { status: number };
+  assert.equal(rE.status, 200, "robots.txt 暖页打开失败时自动升级到 origin/ 并成功");
+  assert.equal(gotos.at(-1), "https://err.example.com/");
+  assert.equal(acquireFetchCalls, 1);
+
+  // 同站点第二次独立请求：命中隔离表，0 次尝试 robots.txt 直接走 origin/
+  const sE2 = new Session("esc-e2");
+  const rE2 = await eHost2.op(sE2, "request", { url: "https://err.example.com/api/env" }) as { status: number };
+  assert.equal(rE2.status, 200);
+  assert.equal(acquireFetchCalls, 1, "已隔离的 origin 不再重复撞 robots.txt");
+
+  failAcquireFetch = false;
+  const sF = new Session("esc-f");
+  const rF = await eHost2.op(sF, "request", { url: "https://stale-warm.example.com/api/data" }) as { status: number };
+  assert.equal(rF.status, 200, "暖页 executeScript 抛权限错（未发出 fetch）时自动升级到 origin/ 并成功");
+  assert.equal(gotos.at(-1), "https://stale-warm.example.com/");
+}
 console.log("host selfcheck ok");

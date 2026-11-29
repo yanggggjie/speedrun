@@ -32,8 +32,8 @@ function call(op, args = {}) {
 const toLog = (...a) => parentPort?.postMessage({ type: "log", text: a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ") });
 console.log = console.info = console.warn = console.error = toLog;
 
-/** 调用另一个 action：action(name, params)，返回它的 result，共用同一次 run 窗口（action 嵌套最多 2 层；spr run -e 里也用它组合批量调用）。 */
-export const action = (name, params = {}) => call("action", { name, params });
+/** 调用另一个 action：action(name, params, { timeoutMs? })，返回它的 result，共用同一次 run 窗口（action 嵌套最多 2 层；spr run -e 里也用它组合批量调用）。 */
+export const action = (name, params = {}, options = {}) => call("action", { name, params, ...(options?.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) });
 
 /** navigate(url | "back" | "forward", { settle?, timeout? })：和 debug 的 navigate 一样，打开网址或后退、前进，等到页面可用（文档不再是 loading）；settle: true 再等页面安静（没有在途请求、DOM 一小段时间没变，最多 2 秒），等渲染完用它，不要 sleep。 */
 export const navigate = (url, options = {}) => call("navigate", { url, ...options });
@@ -48,7 +48,7 @@ const withJson = (res) => ({
 });
 
 /**
- * 在页面里发请求：request({ url, method?, json?, body?, auth?, authQuery?, headers?, timeout? }) → { status, ok, text, json(), ct, finalUrl, ms, source }
+ * 在页面里发请求：request({ url, method?, json?, body?, auth?, authQuery?, headers?, timeout?, warmUrl?, retryOnAuth? }) → { status, ok, text, json(), ct, finalUrl, ms, source }
  * 请求头不用写，speedrun 按顺序凑齐：
  * 1. 浏览器自己带的（cookie）。
  * 2. 从这次窗口里页面发过的请求抄：页面发过同一个 endpoint 就整组抄它的；否则抄这次窗口里值都一样的头（token、xsrf），每次都变的（签名、nonce）不跨 endpoint 抄。
@@ -57,7 +57,8 @@ const withJson = (res) => ({
  *    authQuery：{ <param>: <source> }，来源写法一样，发送时在页面里现读，拼进地址（key、签名放在地址里的站点用）。来源看观察里的「查询参数」。
  *    auth、authQuery 读到的值写盘前一律换成别名，不管名字像不像秘密。
  * 4. 前序请求：先 request 拿到 token，再 headers: { "x-token": r.json().token }（照观察里的「依赖」核对后写）。
- * headers 显式写的最后覆盖。被 401/403 拒时，失败输出里会写抄了什么、没抄什么、下一步；每次都变的头被拒，改用 waitRequest 或 DOM。
+ * headers 显式写的最后覆盖。默认走同源 robots.txt 共享暖页（极速零副作用）；若在暖页上缺 auth/authQuery、命中跨域 SSO 302 跳转，或只读请求（或 retryOnAuth: true）返回 401/403，框架自动驱逐坏暖页并升级打开一次真实页面（默认 origin/ 或指定的 warmUrl）续期重试，不再需要手工包 try/catch navigate。
+ * 被 401/403 拒时，失败输出里会写抄了什么、没抄什么、下一步；每次都变的头被拒，改用 waitRequest 或 DOM。
  * 和当前页面同 origin，或者当前页面自己往那个 origin 发过请求（a.com 页面调 api.a.com）的，在当前页面上发；否则在请求自己的 origin 上开页面发（同一个公司域名下的不同产品互不放行跨域）。
  */
 export async function request(options) {

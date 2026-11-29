@@ -6,7 +6,7 @@ import { RunHost, Session, type FailurePage, type RunOps, type RunPerf } from ".
 import type { AgentWindows } from "../browser/window.ts";
 import type { WindowLog } from "../record/windowlog.ts";
 import { LOGIN_HINT, isLoginUrl } from "../utils/url.ts";
-import { actionSummary, actionTimeoutMs, checkParams, coerceParams, findAction } from "./actions.ts";
+import { actionSummary, actionTimeoutMs, checkParams, coerceParams, resolveAction, formatActionLine, similarActions } from "./actions.ts";
 
 /**
  * 失败的类别，只放 speedrun 确定知道的：not-defined 名字找不到；blocked 依赖写不出来；param 参数不对；
@@ -63,7 +63,7 @@ export function runWindowsOf(log: Pick<WindowLog, "freshName" | "openWindow" | "
   };
 }
 
-export type RunOptions = { depth?: number; chain?: string[]; signal?: AbortSignal; parentKey?: string };
+export type RunOptions = { depth?: number; chain?: string[]; signal?: AbortSignal; parentKey?: string; timeoutMs?: number };
 
 /** 一次 run（含嵌套调用的 action）共用的窗口级上下文：完整 stack、调用记录、draft 列表、失败现场图、取消信号。 */
 type RunContext = {
@@ -155,8 +155,15 @@ export class ActionRunner {
     if (opts.chain?.includes(name)) {
       return earlyFail("usage", `action 不能递归调用自己（${chain.join(" → ")}）`);
     }
-    const found = findAction(this.paths.actionDir, name);
-    if (!found) return earlyFail("not-defined", `${name} is not defined（action 在 ${this.paths.actionDir}/<站点>/<名字>.js）`);
+    const found = resolveAction(this.paths.actionDir, name);
+    if (!found.ok) {
+      if (found.kind === "ambiguous") {
+        return earlyFail("usage", `重名 action「${name}」同时存在于 ${found.sites.join("、")}：请重命名或合并其中之一，或暂用 ${found.sites[0]}/${name} 指定站点`);
+      }
+      const near = similarActions(this.paths.actionDir, name);
+      const hint = near.length ? `；相近 action：${near.map((x) => formatActionLine(x)).join(" | ")}` : "";
+      return earlyFail("not-defined", `${name} is not defined（action 在 ${this.paths.actionDir}/<站点>/<名字>.js${hint}）`);
+    }
     const file = found.file;
     const summary = actionSummary(file, found.site);
     if (summary.status === "blocked") {
@@ -167,7 +174,7 @@ export class ActionRunner {
     const typed = coerceParams(file, params);
     if ("error" in typed) return earlyFail("param", `[${name}] ${typed.error}`);
     params = typed.params;
-    const key = parentKey ?? this.windows.open(name, { action: name, params });
+    const key = parentKey ?? this.windows.open(found.name, { action: name, params });
     if (!parentKey) {
       const controller = new AbortController();
       if (opts.signal) {
@@ -180,7 +187,7 @@ export class ActionRunner {
     const trace = this.traces.get(key)!;
     const session = new Session(key);
     try {
-      const out = await this.work(file, params, actionTimeoutMs(file), session, depth, chain);
+      const out = await this.work(file, params, opts.timeoutMs ?? actionTimeoutMs(file), session, depth, chain);
       if (out.status === "failure") {
         if (!trace.failureShotPromise && session.tab !== undefined) {
           trace.failureShotPromise = this.host.failureShot(session, this.windows.failureFile(key));
@@ -200,6 +207,9 @@ export class ActionRunner {
 
   /** 免落盘运行一段内联组合代码（spr run -e '<js>'）：共用一个 run 窗口，只能调 action() 和 sleep()。 */
   async runInline(code: string, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Outcome> {
+    if (/^\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/.test(code)) {
+      return { status: "failure", code: "usage", error: "spr run -e 不要传外层箭头函数：直接写语句或表达式（自动运行在顶层 async 函数内，内置 action() 和 sleep()）" };
+    }
     const key = this.windows.open("inline", { action: "-e", mode: "inline" });
     const controller = new AbortController();
     if (opts.signal) {
@@ -314,7 +324,12 @@ export class ActionRunner {
         if (out.status === "failure" && logs.length) out.error += `\n--- action 输出 ---\n${logs.slice(-10).join("\n")}`;
         resolve(out);
       };
-      const timer = setTimeout(() => finish({ status: "failure", code: "timeout", error: `action 超过 ${Math.round(limit / 1000)} 秒未结束，已终止；确实需要更久时，在文件头加 @timeout <秒>（或 spr run -e --timeout <秒>），超过 2 分钟的放到后台跑` }), limit);
+      const timer = setTimeout(() => {
+        const doneSummary = trace?.calls.length
+          ? `\n已完成子调用（${trace.calls.length} 次）：${trace.calls.slice(-12).map((c) => `${c.name}(${c.status},${c.ms}ms)`).join("、")}`
+          : "";
+        finish({ status: "failure", code: "timeout", error: `action 超过 ${Math.round(limit / 1000)} 秒未结束，已终止；确实需要更久时，在文件头加 @timeout <秒>（或 spr run -e --timeout <秒>），超过 2 分钟的放到后台跑${doneSummary}` });
+      }, limit);
       if (trace?.controller.signal.aborted) onAbort();
       else trace?.controller.signal.addEventListener("abort", onAbort, { once: true });
       worker.on("error", (e) => { trace?.stacks.push(String(e.stack ?? e)); finish({ status: "failure", code: "internal", error: `${e.name}: ${e.message}` }); });
@@ -335,8 +350,9 @@ export class ActionRunner {
         if (m.op === "action") {
           const name = String(m.args.name);
           const p = Object.fromEntries(Object.entries(m.args.params ?? {}).filter(([, v]) => v !== undefined)) as Record<string, unknown>;
+          const subTimeout = typeof m.args.timeoutMs === "number" && m.args.timeoutMs > 0 ? m.args.timeoutMs : undefined;
           const t0 = Date.now();
-          const child = this.runAction(name, p, { depth: depth + 1, chain, parentKey: session.key });
+          const child = this.runAction(name, p, { depth: depth + 1, chain, parentKey: session.key, ...(subTimeout ? { timeoutMs: subTimeout } : {}) });
           trace?.children.add(child);
           void child.finally(() => trace?.children.delete(child));
           run = child.then((o) => {

@@ -1,7 +1,7 @@
 import { EXIT } from "../protocol.ts";
 import type { Outcome } from "../run/runner.ts";
 import type { Row } from "../record/types.ts";
-import { findAction, promoteAction, actionSummary } from "../run/actions.ts";
+import { resolveAction, formatActionLine, promoteAction, actionSummary, similarActions, syncActionIndex } from "../run/actions.ts";
 import { parseArgs, valueOf } from "./args.ts";
 import { indent, type Ctx, type Output } from "./context.ts";
 
@@ -15,7 +15,7 @@ export const RUN_USAGE = "spr run <action> [--参数 值 ...] | spr run -e '<js>
 export async function runCommand(argv: string[], ctx: Ctx, out: Output): Promise<void> {
   const a = parseArgs(argv, { values: ["eval", "timeout"], switches: ["help"], short: { e: "eval", h: "help" }, params: true });
   if ("error" in a) return out.usage(`${a.error}。用法：${RUN_USAGE}`);
-  if (a.switches.has("help")) { out.line(`ok ${RUN_HELP}`); return; }
+  if (a.switches.has("help")) { out.rec.mode = "help"; out.line(`ok ${RUN_HELP}`); return; }
   const evalCode = valueOf(a, "eval");
   const timeoutRaw = valueOf(a, "timeout");
   let timeoutMs: number | undefined;
@@ -37,17 +37,23 @@ export async function runCommand(argv: string[], ctx: Ctx, out: Output): Promise
   if (extra.length) return out.usage(`多余的参数：${extra.join(" ")}（参数要写成 --<name> <value>）。用法：${RUN_USAGE}`);
   if (name === "list") return out.usage(`list 是保留名`);
   out.rec.mode = "action";
-  const found = findAction(ctx.log.dir, name);
-  if (!found) {
-    const msg = `没有叫 ${name} 的 action：先用 rg 搜 ${ctx.log.dir}，没有现成的就用 spr debug ${name} navigate <网址> 直接完成任务`;
-    out.rec.error = { code: "not-defined", message: msg };
+  const found = resolveAction(ctx.log.dir, name);
+  if (!found.ok) {
+    if (found.kind === "ambiguous") {
+      const msg = `重名 action「${name}」同时存在于 ${found.sites.join("、")}：请重命名或合并其中之一，或暂用 ${found.sites[0]}/${name} 指定站点`;
+      out.rec.error = { code: "usage", message: msg };
+      return out.usage(msg);
+    }
+    const near = similarActions(ctx.log.dir, name);
+    const hint = near.length
+      ? `\n相近 action：\n${near.map((x) => `  ${formatActionLine(x)}`).join("\n")}`
+      : "";
+    const msg = `没有叫 ${name} 的 action：用 spr ls <关键词> 查已有 action，没有现成的就用 spr debug ${name} navigate <网址> 直接完成任务${hint}`;
+    out.rec.error = { code: "not-defined", message: msg.split("\n", 1)[0]! };
     return out.usage(msg);
   }
   await ctx.ensureExtension();
-  const outcome = await ctx.runner.runAction(name, a.params, { ...(out.signal ? { signal: out.signal } : {}) });
-  if (timeoutMs !== undefined) {
-    // 命令行显式传 --timeout 时仅提示文件头也可声明，单次 runAction 已走文件头或默认上限
-  }
+  const outcome = await ctx.runner.runAction(name, a.params, { ...(timeoutMs ? { timeoutMs } : {}), ...(out.signal ? { signal: out.signal } : {}) });
   return presentOutcome(name, outcome, ctx, out, { mode: "action", params: a.params });
 }
 
@@ -109,7 +115,10 @@ function finishRun(ctx: Ctx, name: string, outcome: Outcome): string[] {
   }
   if (outcome.status === "success") {
     const promoted = (outcome.drafts ?? []).filter((file) => promoteAction(file)).map((file) => actionSummary(file).name);
-    if (promoted.length) lines.push(`已变成 verified：${promoted.join("、")}`);
+    if (promoted.length) {
+      try { syncActionIndex(ctx.log.dir); } catch { /* 忽略索引写失败 */ }
+      lines.push(`已变成 verified：${promoted.join("、")}`);
+    }
   }
   if (outcome.status === "failure") {
     const target = outcome.failedAction ?? (name === "-e" ? "explore" : name);

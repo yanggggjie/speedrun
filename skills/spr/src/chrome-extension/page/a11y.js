@@ -200,24 +200,28 @@
     const el = inner;
     if (el.disabled || el.readOnly) throw new Error("这个控件是禁用或只读的");
     const base = { target: T.desc(el), loc: T.locOf(outer) };
-    if (el instanceof HTMLSelectElement) {
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "select") {
       const want = String(t.value ?? "");
       const opt = [...el.options].find((o) => o.value === want || clean(o.text) === want);
       if (!opt) throw new Error(`下拉框里没有选项「${want}」，可选：${[...el.options].map((o) => clean(o.text)).slice(0, 12).join(" | ")}`);
-      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(el, opt.value);
-      el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+      const win = el.ownerDocument?.defaultView || window;
+      const SelectProto = win.HTMLSelectElement?.prototype || HTMLSelectElement.prototype;
+      const Ev = win.Event || Event;
+      Object.getOwnPropertyDescriptor(SelectProto, "value").set.call(el, opt.value);
+      el.dispatchEvent(new Ev("input", { bubbles: true, composed: true }));
+      el.dispatchEvent(new Ev("change", { bubbles: true, composed: true }));
       return { ...base, kind: "select", value: clean(opt.text) };
     }
     el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     const r = el.getBoundingClientRect();
     const at = { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-    if (el instanceof HTMLInputElement && /^(checkbox|radio)$/i.test(el.type)) return { ...base, ...at, kind: "check", checked: el.checked };
-    if (el.isContentEditable || el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && !/^(button|submit|reset|image|file|hidden|color|range)$/i.test(el.type))) {
+    if (tag === "input" && /^(checkbox|radio)$/i.test(el.type)) return { ...base, ...at, kind: "check", checked: el.checked };
+    if (el.isContentEditable || tag === "textarea" || (tag === "input" && !/^(button|submit|reset|image|file|hidden|color|range)$/i.test(el.type))) {
       if (el.focus) el.focus({ preventScroll: true });
       return { ...base, ...at, kind: "text" };
     }
-    throw new Error(`form_input 不支持 <${el.tagName.toLowerCase()}${el.type ? ` type=${el.type}` : ""}>：用 computer left_click 点它`);
+    throw new Error(`form_input 不支持 <${tag}${el.type ? ` type=${el.type}` : ""}>：用 computer left_click 点它`);
   };
   /** 复选框现在勾没勾（form_input 点完核对）。 */
   T.exec.checked = async (t) => { const el = await elementOf(t); const box = el && (el.matches("input") ? el : el.querySelector("input")); return { checked: !!box?.checked }; };
@@ -255,7 +259,7 @@
         if (tag === "img" && el.src) line += ` src="${el.src.slice(0, 100)}"`;
         if (tag === "input") line += ` type="${el.type || "text"}"`;
         if (/^(input|textarea)$/.test(tag) && el.value && !T.sensitiveField(el)) line += ` value="${String(el.value).slice(0, 100)}"`;
-        if (el instanceof HTMLInputElement && /^(checkbox|radio)$/i.test(el.type)) line += ` checked=${el.checked}`;
+        if (tag === "input" && /^(checkbox|radio)$/i.test(el.type)) line += ` checked=${el.checked}`;
         for (const a of ["aria-expanded", "aria-checked", "aria-selected", "aria-pressed"]) { const v = el.getAttribute(a); if (v) line += ` ${a.slice(5)}=${v}`; }
         if (el.disabled) line += " disabled";
         if (tag === "select") line += ` options=[${[...el.options].slice(0, 30).map((o) => `${o.selected ? "*" : ""}"${clean(o.text)}"`).join(", ")}]`;

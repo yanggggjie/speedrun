@@ -4,6 +4,7 @@ import { SESSION_DIR, SESSION_SOCK, DATA_HOME } from "../utils/constants.ts";
 import { ping as pingDaemon } from "../session/client.ts";
 import { connectable } from "../session/server.ts";
 import { WindowLog } from "../record/windowlog.ts";
+import { duplicateActions } from "../run/actions.ts";
 import { readVersion } from "../store/version.ts";
 import { chromeRunning } from "../browser/connect.ts";
 import { ABI } from "../browser/extension.ts";
@@ -96,14 +97,22 @@ async function collectChecks(): Promise<Check[]> {
 
   // 日志：几个窗口、占了多少空间
   // 用 load() 不用 open()：open() 会建目录，doctor 只读
-  const usage = (() => { try { const l = new WindowLog(); l.load(); return { u: l.usage(), debug: l.listWindows("debug").length, run: l.listWindows("run").length }; } catch { return null; } })();
+  const usage = (() => { try { const l = new WindowLog(); l.load(); return { u: l.usage(), debug: l.listWindows("debug").length, run: l.listWindows("run").length, test: l.listWindows("test").length }; } catch { return null; } })();
   const mb = (n: number): string => (n / 1024 / 1024).toFixed(1);
   add({
     name: "record",
     ok: true,
-    detail: `${usage?.debug ?? 0} 个 debug 窗口（时间线和请求文件 ${mb(usage?.u.debug.light ?? 0)}MB，响应体、页面和截图 ${mb(usage?.u.debug.heavy ?? 0)}MB），${usage?.run ?? 0} 个 run 窗口`,
+    detail: `${usage?.debug ?? 0} 个 debug 窗口（时间线和请求文件 ${mb(usage?.u.debug.light ?? 0)}MB，响应体、页面和截图 ${mb(usage?.u.debug.heavy ?? 0)}MB），${usage?.run ?? 0} 个 run 窗口，${usage?.test ?? 0} 个 test 窗口`,
     fix: "",
     optional: true,
+  });
+
+  const dups = duplicateActions(path.join(DATA_HOME, "action"));
+  add({
+    name: "actions",
+    ok: dups.length === 0,
+    detail: dups.length === 0 ? "无重名冲突" : `发现 ${dups.length} 个跨站重名：${dups.map((d) => `${d.name}（${d.sites.join("、")}）`).join("；")}`,
+    fix: "重命名或合并 ~/.speedrun/action/ 下的重名 action，确保 action 名全局唯一",
   });
 
   // 版本：运行中的 daemon 和已加载的扩展是不是部署目录里的最新版本。不影响退出码。

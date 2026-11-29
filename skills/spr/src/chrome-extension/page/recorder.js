@@ -39,19 +39,21 @@
 
   let seq = 0;
   const docId = T.doc; // 这次页面加载的编号：rid = docId:请求序号，daemon 靠它找回这个请求的原始内容
+  const isHttp = (u) => typeof u === "string" && /^https?:/i.test(u);
   // ---- fetch ----
   const prevFetch = window.fetch;
   window.fetch = function (input, init) {
-    const id = ++seq, t0 = performance.now();
     let url, method, reqBody = null, reqHeaders = null;
     try {
       const r = input instanceof Request ? input : null;
       url = new URL(r ? r.url : String(input), location.href).href;
+      if (!isHttp(url)) return prevFetch.apply(this, arguments);
       method = (init?.method || r?.method || "GET").toUpperCase();
       reqHeaders = hdrs(r?.headers, init?.headers);
       if (init && "body" in init) reqBody = bodyStr(init.body);
       else if (r && method !== "GET" && method !== "HEAD") reqBody = "[Request body not read]";
     } catch {}
+    const id = ++seq, t0 = performance.now();
     const p = prevFetch.apply(this, arguments);
     p.then(async (res) => {
       const rec = { k: "net", via: "fetch", id, rid: docId + ":" + id, url, finalUrl: res.url, method, reqHeaders, reqBody, status: res.status, ct: res.headers.get("content-type"), ms: Math.round(performance.now() - t0), at: Math.round(t0) };
@@ -80,7 +82,10 @@
   // ---- XHR ----
   const xo = XMLHttpRequest.prototype.open, xs = XMLHttpRequest.prototype.send, xh = XMLHttpRequest.prototype.setRequestHeader;
   XMLHttpRequest.prototype.open = function (m, u) {
-    try { this.__t = { method: String(m).toUpperCase(), url: new URL(String(u), location.href).href }; } catch {}
+    try {
+      const url = new URL(String(u), location.href).href;
+      this.__t = isHttp(url) ? { method: String(m).toUpperCase(), url } : null;
+    } catch { this.__t = null; }
     return xo.apply(this, arguments);
   };
   XMLHttpRequest.prototype.setRequestHeader = function (k, v) {

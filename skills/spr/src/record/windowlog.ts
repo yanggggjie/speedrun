@@ -16,13 +16,14 @@ import type { Row } from "./types.ts";
  * 编号 seq 全局递增，上界按块落盘到 <root>/action/.seq：崩溃重启只会留下编号空洞，不会重复。只有 daemon 写这些目录。
  */
 export type Tier = "light" | "heavy";
-export type WinKind = "debug" | "run";
+export type WinKind = "debug" | "run" | "test";
 export type WindowMeta = { id: string; kind: WinKind; createdAt: number } & Record<string, unknown>;
 export type WindowUsage = { kind: WinKind; light: number; heavy: number; createdAt: number };
 
 const SEQ_BLOCK = 1000;
 const BODY_MEMO_MAX = 5_000;
-const KIND_DIR: Record<WinKind, string> = { debug: "debug-windows", run: "run-windows" };
+const KIND_DIR: Record<WinKind, string> = { debug: "debug-windows", run: "run-windows", test: "test-windows" };
+const ALL_KINDS: readonly WinKind[] = ["debug", "run", "test"];
 
 
 const pad = (n: number): string => String(n).padStart(2, "0");
@@ -73,7 +74,7 @@ export class WindowLog {
   /** 只读地扫一遍已有的窗口（doctor 用：不建目录）。 */
   load(): void {
     try { this.seq = this.seqHigh = Math.max(0, Number(fs.readFileSync(this.seqFile(), "utf8").trim()) || 0); } catch { /* 第一次 */ }
-    for (const kind of ["debug", "run"] as const) {
+    for (const kind of ALL_KINDS) {
       const base = path.join(this.root, KIND_DIR[kind]);
       if (!fs.existsSync(base)) continue;
       for (const e of fs.readdirSync(base, { withFileTypes: true })) if (e.isDirectory()) this.scan(e.name, kind);
@@ -126,7 +127,7 @@ export class WindowLog {
   kindOf(win: string): WinKind | undefined {
     const known = this.wins.get(win)?.kind;
     if (known) return known;
-    for (const kind of ["debug", "run"] as const) if (fs.existsSync(path.join(this.root, KIND_DIR[kind], win, "meta.json"))) { this.scan(win, kind); return kind; }
+    for (const kind of ALL_KINDS) if (fs.existsSync(path.join(this.root, KIND_DIR[kind], win, "meta.json"))) { this.scan(win, kind); return kind; }
     return undefined;
   }
 
@@ -250,8 +251,8 @@ export class WindowLog {
 
   // ---- 占用、淘汰用 ----
 
-  usage(): { debug: { light: number; heavy: number }; run: { light: number; heavy: number }; windows: Record<string, WindowUsage> } {
-    const total = { debug: { light: 0, heavy: 0 }, run: { light: 0, heavy: 0 } };
+  usage(): { debug: { light: number; heavy: number }; run: { light: number; heavy: number }; test: { light: number; heavy: number }; windows: Record<string, WindowUsage> } {
+    const total = { debug: { light: 0, heavy: 0 }, run: { light: 0, heavy: 0 }, test: { light: 0, heavy: 0 } };
     for (const u of this.wins.values()) { total[u.kind].light += u.light; total[u.kind].heavy += u.heavy; }
     return { ...total, windows: Object.fromEntries(this.wins) };
   }

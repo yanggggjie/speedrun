@@ -7,7 +7,7 @@ import type { AuthSnapshot } from "../record/auth.ts";
 import { endpointKey, endpointOf } from "../record/digest.ts";
 import { fetchableHeaders, headerKinds, notableHeaders } from "../record/headers.ts";
 import { EXTENSION_COMMAND_TIMEOUT_MS, GOTO_WAIT_MS, QUIET_MAX_MS, STEP_TIMEOUT_MS, WAIT_REQUEST_MS } from "../utils/constants.ts";
-import { isSameSite, parseUrl, siteOfUrl } from "../utils/url.ts";
+import { isLoginUrl, isSameSite, LOGIN_HINT, parseUrl, siteOfUrl } from "../utils/url.ts";
 import type { AgentWindows } from "./window.ts";
 
 /** 一次运行（或一次 debug）用到的页面：绑定到 speedrun agent 窗口里的一个标签页，站点（origin）变了就换一个。 */
@@ -21,6 +21,8 @@ export class Session {
   inlineOnly = false;
   /** 刚 goto 过、还没等过页面安静：request 抄头时这个窗口里还没有同站请求，就先等一次安静。 */
   fresh = false;
+  /** 当前绑定的是纯 HTTP request() 共享暖页（robots.txt）：不可被 navigate/DOM/eval 污染。 */
+  fetchOnly = false;
   constructor(key: string) { this.key = key; }
 }
 
@@ -193,34 +195,53 @@ export class RunHost {
     finally { done(); }
   }
 
-  /** 把 session 绑到 origin 的标签页：已经是就复用，否则归还旧页再拿一个（blank 为真时未命中池直接开空白页）。 */
+  /** 把 session 绑到 origin 的独占页面标签页：已经是独占同源页就复用，否则归还/脱离旧页再拿一个。 */
   async bind(s: Session, origin: string, blank = false): Promise<number> {
     s.lastUsed = Date.now();
     // 不再每次列标签页确认还在：标签页被关了，callTab 会发现并重新拿
-    if (s.tab !== undefined && s.origin === origin) return s.tab;
+    if (s.tab !== undefined && !s.fetchOnly && s.origin === origin) return s.tab;
     if (s.tab !== undefined) this.releaseTab(s);
     const t0 = Date.now();
     s.tab = await this.d.win.acquire(origin, s.key, blank ? { blank: true } : {});
     this.addStat(s.key, "openMs", Date.now() - t0);
     s.origin = origin;
+    s.fetchOnly = false;
     this.byTab.set(s.tab, s);
     return s.tab;
   }
 
-  /** 归还单次调用持有的标签页（不清理窗口级状态）。 */
+  /** 把 session 绑到 origin 的纯 HTTP request() 暖页：同窗口并发共享 1 个 tab，跨 run 复用暖页池。 */
+  async bindFetch(s: Session, origin: string): Promise<number> {
+    s.lastUsed = Date.now();
+    if (s.tab !== undefined && s.origin === origin) return s.tab;
+    if (s.tab !== undefined) this.releaseTab(s);
+    const t0 = Date.now();
+    const got = this.d.win.acquireFetch
+      ? await this.d.win.acquireFetch(origin, s.key)
+      : { tabId: await this.d.win.acquire(origin, s.key), reused: false };
+    if (!got.reused) this.addStat(s.key, "openMs", Date.now() - t0);
+    s.tab = got.tabId;
+    s.origin = origin;
+    s.fetchOnly = true;
+    this.byTab.set(s.tab, s);
+    return s.tab;
+  }
+
+  /** 归还单次调用持有的标签页（不清理窗口级状态）；fetchOnly 共享暖页不释放，随窗口 dispose 归还跨 run 暖页池。 */
   releaseTab(s: Session): void {
     const tab = s.tab;
-    if (tab !== undefined) {
+    if (tab !== undefined && !s.fetchOnly) {
       this.d.win.release(tab);
       if (this.byTab.get(tab) === s) this.byTab.delete(tab);
     }
     s.tab = undefined;
     s.origin = undefined;
+    s.fetchOnly = false;
   }
 
   /** run 失败时留一张现场：当前页面的 URL、标题和截图（存成 file，扩展名按图片类型）。没有页面、或任何一步失败就返回 undefined，不影响原来的错误。 */
   async failureShot(s: Session, file: string): Promise<FailurePage | undefined> {
-    if (s.tab === undefined) return undefined;
+    if (s.tab === undefined || s.fetchOnly) return undefined;
     const tab = s.tab;
     try {
       const info = ((await this.d.link.request("tabs")) as { tabs: { tabId: number; url: string; title: string }[] }).tabs.find((t) => t.tabId === tab);
@@ -241,13 +262,14 @@ export class RunHost {
     for (const [id, w] of this.waits) if (w.key === key) { this.waits.delete(id); w.resolve?.(undefined); } // action 中途失败没等完的
     for (const [id, w] of this.messageWaits) if (w.key === key) { this.messageWaits.delete(id); w.resolve?.(undefined); }
     if (typeof target !== "string") this.releaseTab(target);
+    for (const [tab, sess] of this.byTab) if (sess.key === key) this.byTab.delete(tab);
     // 窗口关掉（run 结束、debug close）：这个窗口的原始请求一起清掉
     this.d.raw.dropWindow(key);
     this.rejected.delete(key);
   }
 
   private page(s: Session): number {
-    if (s.tab === undefined) throw new Error("还没有打开页面：action 第一步先 navigate(url)；debug 窗口里用 spr debug <名> navigate <网址>");
+    if (s.tab === undefined || s.fetchOnly) throw new Error("还没有打开页面：action 第一步先 navigate(url)；debug 窗口里用 spr debug <名> navigate <网址>");
     s.lastUsed = Date.now();
     return s.tab;
   }
@@ -261,12 +283,17 @@ export class RunHost {
       const res = (await withTimeout(this.d.link.request("call", { tabId: tab, fn, args }, linkTimeout), timeoutMs, "页面调用", signal)) as { v: unknown };
       return res.v;
     } catch (e) {
-      // 标签页被关了（用户关了窗口、被回收）：在同一个站点重新拿一个再试一次
+      // 标签页被关了（用户关了窗口、暖页被回收）：在同一个站点重新拿一个再试一次
       const s = this.byTab.get(tab);
-      if (!/No tab with id/.test(e instanceof Error ? e.message : String(e)) || !s || !s.origin || s.tab !== tab) throw e;
+      if (!/No tab with id|只能在 speedrun 自己的标签页/.test(e instanceof Error ? e.message : String(e)) || !s || !s.origin || s.tab !== tab) throw e;
       const origin = s.origin;
-      this.releaseTab(s);
-      const fresh = await this.bind(s, origin);
+      const wasFetch = s.fetchOnly;
+      this.d.win.removeTab?.(tab);
+      this.byTab.delete(tab);
+      s.tab = undefined;
+      s.origin = undefined;
+      s.fetchOnly = false;
+      const fresh = wasFetch ? await this.bindFetch(s, origin) : await this.bind(s, origin);
       const res = (await withTimeout(this.d.link.request("call", { tabId: fresh, fn, args }, linkTimeout), timeoutMs, "页面调用", signal)) as { v: unknown };
       return res.v;
     } finally {
@@ -285,7 +312,7 @@ export class RunHost {
   }
 
   async op(s: Session, name: string, a: any): Promise<unknown> {
-    if (s.inlineOnly) throw new Error(`spr run -e 里只能调用 action("名字", 参数) 和 sleep(ms)，不能直接操作页面或发 request：页面与请求逻辑写成 ~/.speedrun/action/<站点>/<名字>.js`);
+    if (s.inlineOnly) throw new Error(`spr run -e 里只能调用 action("名字", 参数) 和 sleep(ms)，不能直接操作页面或发 request：临时试探接口请用 spr debug <窗口名> request <网址>（自动留痕并可沉淀），正式复用写成 ~/.speedrun/action/<站点>/<名字>.js`);
     const t0 = Date.now();
     const timed = <T>(p: Promise<T>, bucket: keyof RunPerf, opName: keyof RunOps): Promise<T> => p.finally(() => this.addStat(s.key, bucket, Date.now() - t0, opName));
     switch (name) {
@@ -379,53 +406,161 @@ export class RunHost {
   }
 
   /**
+   * 暖页懒升级：当纯 HTTP robots.txt 共享暖页缺少路径 Cookie、命中跨域 SSO 302 跳转（Failed to fetch）或返回 401/403 时，
+   * 驱逐失效暖页并打开一次真实页面（默认 origin/ 或 action 指定的 warmUrl）尝试静默续期/种 Cookie；若落到登录页立即中止提示用户登录。
+   */
+  private async escalateWarmPage(s: Session, target: URL, warmUrl?: string): Promise<number> {
+    const oldTab = s.tab;
+    if (oldTab !== undefined) {
+      if (this.byTab.get(oldTab) === s) this.byTab.delete(oldTab);
+      s.tab = undefined;
+      s.origin = undefined;
+      s.fetchOnly = false;
+      await this.d.win.evictTab?.(oldTab);
+    }
+    const openUrl = warmUrl?.trim() ? warmUrl.trim() : `${target.origin}/`;
+    const nav = await this.navigate(s, { url: openUrl, settle: true });
+    let navOrigin = "";
+    try { navOrigin = new URL(nav.url).origin; } catch {}
+    if (isLoginUrl(nav.url) && (!isLoginUrl(openUrl) || navOrigin !== target.origin)) {
+      throw new Error(`需要登录（${nav.url}）：${LOGIN_HINT}`);
+    }
+    return this.page(s);
+  }
+
+  /**
    * 在页面里发请求。请求头按顺序凑齐：浏览器自己带的（cookie）→ 从这次窗口里页面发过的请求抄 → auth 声明的页面固定位置（发送时现读）→ headers 显式写的。
    * authQuery 和 auth 一样在页面里现读，拼进地址的查询参数。auth、authQuery 读到的值登记给脱敏器：日志里一律是别名，不管名字像不像秘密。
    * 从页面请求抄：页面发过同一个 endpoint 就整组抄它最近一次的；否则按头名看这次窗口里的同站请求，值都一样的（页面级不变）抄，各不相同的（签名、nonce）不跨 endpoint 抄。
    * 只用这次窗口里的原始请求，不用以前或别的窗口的。
+   * 默认走 origin/robots.txt 共享暖页（极速零副作用）；若在暖页上缺 Cookie、撞跨域 SSO 302 或幂等请求被 401/403 拒，框架自动升级打开一次真实页续期重试（至多 1 次）。
    */
-  private async request(s: Session, a: { url: string; method?: string; headers?: Record<string, string>; json?: unknown; body?: string; auth?: Record<string, string>; authQuery?: Record<string, string>; timeout?: number }): Promise<unknown> {
+  private async request(s: Session, a: { url: string; method?: string; headers?: Record<string, string>; json?: unknown; body?: string; auth?: Record<string, string>; authQuery?: Record<string, string>; timeout?: number; warmUrl?: string; retryOnAuth?: boolean }): Promise<unknown> {
     const method = (a.method ?? (a.json !== undefined || a.body !== undefined ? "POST" : "GET")).toUpperCase();
-    let target: URL;
-    try { target = new URL(a.url); } catch { throw new Error(`request 需要完整的网址：${a.url}`); }
+    let initialTarget: URL;
+    try { initialTarget = new URL(a.url); } catch { throw new Error(`request 需要完整的网址：${a.url}`); }
     // 在当前页面上发：和它同 origin，或者这个页面在这次窗口里自己往这个 origin 发过请求（跨域是页面本来就在做的，CORS 放行）。
-    // 只看注册域名不够：同一个公司域名下的不同产品（a.example.com 和 b.example.com）互不放行跨域，从别的页面发会被 403。其余在请求自己的 origin 上开页面发
-    const tab = s.tab !== undefined && s.origin && (s.origin === target.origin || this.pageCalled(s, target.origin)) ? this.page(s) : await this.bind(s, target.origin);
+    // 只看注册域名不够：同一个公司域名下的不同产品（a.example.com 和 b.example.com）互不放行跨域，从别的页面发会被 403。其余在请求自己的 origin 上走共享暖页发
+    let tab: number;
+    let escalated = false;
+    const isWarmTabFailure = (e: unknown): boolean =>
+      /暖页.*未就绪|Cannot access contents of url|showing error page|chrome-error:|页面里没有 speedrun 的脚本/i.test(
+        e instanceof Error ? e.message : String(e),
+      );
+    if (s.tab !== undefined && s.origin && (s.origin === initialTarget.origin || this.pageCalled(s, initialTarget.origin))) {
+      s.lastUsed = Date.now();
+      tab = s.tab;
+    } else if (this.d.win.isWarmQuarantined?.(initialTarget.origin)) {
+      escalated = true;
+      tab = await this.escalateWarmPage(s, initialTarget, a.warmUrl);
+    } else {
+      try {
+        tab = await this.bindFetch(s, initialTarget.origin);
+      } catch (e) {
+        if (!isWarmTabFailure(e)) throw e;
+        if (/showing error page|chrome-error:/i.test(e instanceof Error ? e.message : String(e))) {
+          this.d.win.quarantineWarm?.(initialTarget.origin);
+        }
+        escalated = true;
+        tab = await this.escalateWarmPage(s, initialTarget, a.warmUrl);
+      }
+    }
     let body: string | null = null;
     if (a.json !== undefined) body = JSON.stringify(a.json);
     else if (a.body !== undefined) body = a.body;
-    const endpoint = endpointKey(method, endpointOf(target.href, a.json ?? body ?? undefined).name);
-    const copy = await this.copyHeaders(s, target, endpoint);
-    const headers: Record<string, string> = { ...copy.headers };
-    // 声明了来源的头和查询参数：发送时在页面里现读，取不到就报错，不静默发出去；读到的值登记给脱敏器
     const auth = Object.fromEntries(Object.entries(a.auth ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
     const authQuery = a.authQuery ?? {};
     const specs = { ...Object.fromEntries(Object.entries(auth).map(([k, v]) => [`h:${k}`, v])), ...Object.fromEntries(Object.entries(authQuery).map(([k, v]) => [`q:${k}`, v])) };
-    if (Object.keys(specs).length) {
-      const vals = (await this.callTab(tab, "authRead", [specs])) as Record<string, string | null>;
-      for (const [key, spec] of Object.entries(specs)) {
-        const name = key.slice(2), header = key.startsWith("h:");
-        const v = vals?.[key];
-        if (v == null) throw new Error(`取不到${header ? "请求头" : "查询参数"} ${name}（${spec}）：页面里没有这个值（没登录、换了存储位置，或页面不对）`);
-        this.d.ingest.sanitizer.register(v);
-        if (header) headers[name] = v;
-        else target.searchParams.set(name, v);
-      }
-    }
-    for (const [k, v] of Object.entries(a.headers ?? {})) headers[k.toLowerCase()] = v;
-    if (a.json !== undefined) headers["content-type"] ??= "application/json";
-    const source = { from: copy.from, copied: Object.keys(copy.headers), skipped: copy.skipped, auth: Object.keys(auth), authQuery: Object.keys(authQuery) };
-    const safe = this.d.ingest.sanitizer.url(target.href);
-    const detail = { method, endpoint, bareUrl: safe.bareUrl, query: safe.query, ...(a.json !== undefined ? { reqBody: JSON.stringify(this.d.ingest.sanitizer.body(a.json)).slice(0, 4000) } : {}), headersFrom: source.from, copied: source.copied, ...(source.skipped.length ? { skipped: source.skipped } : {}) };
-    this.noteSent(s.key, method, endpoint, "direct");
+    const safeToRetry = READ_METHODS.has(method) || a.retryOnAuth === true;
     const stepMs = a.timeout ?? STEP_TIMEOUT_MS;
-    const res = await this.log(tab, "request", `${method} ${safe.bareUrl}`, detail, async () => {
-      const r = await withTimeout(this.callTab(tab, "fetch", [{ method, url: target.href, headers, body, timeout: stepMs }], stepMs + 3000), stepMs + 3000, "请求");
-      if (r.ok === false) throw new Error(`请求失败：${r.error}`);
-      return { ...r, source };
-    }, (r: any) => ({ status: r.status, size: r.size, ms: r.ms })) as { status?: number };
-    if (res.status === 401 || res.status === 403) this.rejected.set(s.key, rejectHint(endpoint, res.status, source));
-    return res;
+
+    for (;;) {
+      const target = new URL(initialTarget.href);
+      const onFetchWarm = s.fetchOnly && tab === s.tab;
+      const endpoint = endpointKey(method, endpointOf(target.href, a.json ?? body ?? undefined).name);
+      const copy = await this.copyHeaders(s, target, endpoint);
+      const headers: Record<string, string> = { ...copy.headers };
+      // 声明了来源的头和查询参数：发送时在页面里现读，取不到或暖页本身失效时自动升级到真实页重试一次
+      if (Object.keys(specs).length) {
+        let vals: Record<string, string | null>;
+        try {
+          vals = (await this.callTab(tab, "authRead", [specs])) as Record<string, string | null>;
+        } catch (e) {
+          if (onFetchWarm && !escalated && isWarmTabFailure(e)) {
+            escalated = true;
+            tab = await this.escalateWarmPage(s, target, a.warmUrl);
+            continue;
+          }
+          throw e;
+        }
+        const missing = Object.entries(specs).find(([key]) => vals?.[key] == null);
+        if (missing) {
+          if (onFetchWarm && !escalated) {
+            // robots.txt 缺少首页 meta 标签属确定性结构不匹配，短期隔离避免每次重复撞暖页
+            if (missing[1].replace(/^Bearer\s+/i, "").startsWith("meta:")) {
+              this.d.win.quarantineWarm?.(target.origin);
+            }
+            escalated = true;
+            tab = await this.escalateWarmPage(s, target, a.warmUrl);
+            continue;
+          }
+          const [key, spec] = missing;
+          const name = key.slice(2), header = key.startsWith("h:");
+          throw new Error(`取不到${header ? "请求头" : "查询参数"} ${name}（${spec}）：页面里没有这个值（没登录、换了存储位置，或页面不对）`);
+        }
+        for (const [key] of Object.entries(specs)) {
+          const name = key.slice(2), header = key.startsWith("h:");
+          const v = vals![key]!;
+          this.d.ingest.sanitizer.register(v);
+          if (header) headers[name] = v;
+          else target.searchParams.set(name, v);
+        }
+      }
+      for (const [k, v] of Object.entries(a.headers ?? {})) headers[k.toLowerCase()] = v;
+      if (a.json !== undefined) headers["content-type"] ??= "application/json";
+      const source = { from: copy.from, copied: Object.keys(copy.headers), skipped: copy.skipped, auth: Object.keys(auth), authQuery: Object.keys(authQuery) };
+      const safe = this.d.ingest.sanitizer.url(target.href);
+      const detail = { method, endpoint, bareUrl: safe.bareUrl, query: safe.query, ...(a.json !== undefined ? { reqBody: JSON.stringify(this.d.ingest.sanitizer.body(a.json)).slice(0, 4000) } : {}), headersFrom: source.from, copied: source.copied, ...(source.skipped.length ? { skipped: source.skipped } : {}), ...(escalated ? { escalated: true } : {}) };
+      this.noteSent(s.key, method, endpoint, "direct");
+      const rawRes = await this.log(tab, "request", `${method} ${safe.bareUrl}`, detail, async () => {
+        let r: any;
+        try {
+          r = await withTimeout(this.callTab(tab, "fetch", [{ method, url: target.href, headers, body, timeout: stepMs }], stepMs + 3000), stepMs + 3000, "请求");
+        } catch (e) {
+          // 暖页尚未离开 about:blank 或落入错误页时 executeScript 直接失败（fetch 从未发出），安全升级到真实页重试
+          if (onFetchWarm && !escalated && isWarmTabFailure(e)) {
+            return { __retryWarmFailure: true, error: e instanceof Error ? e.message : String(e) };
+          }
+          throw e;
+        }
+        if (r.ok === false) {
+          if (r.authRedirect && onFetchWarm && !escalated) return { __retryAuthRedirect: true, error: r.error };
+          if (r.authRedirect) throw new Error(`请求疑似触发跨域登录跳转（${r.error}）：${LOGIN_HINT}`);
+          throw new Error(`请求失败：${r.error}`);
+        }
+        return { ...r, source };
+      }, (r: any) => (r.__retryWarmFailure ? { warmEscalated: true } : r.__retryAuthRedirect ? { authRedirect: true } : { status: r.status, size: r.size, ms: r.ms })) as { status?: number; __retryWarmFailure?: boolean; __retryAuthRedirect?: boolean; error?: string };
+
+      if (rawRes.__retryWarmFailure) {
+        escalated = true;
+        tab = await this.escalateWarmPage(s, target, a.warmUrl);
+        continue;
+      }
+
+      if (rawRes.__retryAuthRedirect) {
+        escalated = true;
+        tab = await this.escalateWarmPage(s, target, a.warmUrl);
+        if (safeToRetry) continue;
+        throw new Error(`请求疑似触发跨域 SSO 登录跳转（${rawRes.error}），已打开站点页面完成续期；因非只读请求（${method}）未自动重发，请核对副作用后重试（只读 POST 可传 retryOnAuth: true）`);
+      }
+      if ((rawRes.status === 401 || rawRes.status === 403) && onFetchWarm && !escalated && safeToRetry) {
+        escalated = true;
+        tab = await this.escalateWarmPage(s, target, a.warmUrl);
+        continue;
+      }
+      if (rawRes.status === 401 || rawRes.status === 403) this.rejected.set(s.key, rejectHint(endpoint, rawRes.status, source));
+      return rawRes;
+    }
   }
 
   /** 当前页面（session 的 origin）在这次窗口里是不是自己往 origin 发过请求。 */

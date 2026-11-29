@@ -12,7 +12,7 @@ import { runCommand, type Ctx } from "./commands/index.ts";
 import { RunHost } from "./browser/host.ts";
 import { DebugWindows } from "./debug/windows.ts";
 import { ActionRunner, runWindowsOf } from "./run/runner.ts";
-import { coveredEndpoints, syncActionLib } from "./run/actions.ts";
+import { coveredEndpoints, syncActionIndex, syncActionLib } from "./run/actions.ts";
 import { AgentWindows } from "./browser/window.ts";
 import { Ingestor, type PageMsg } from "./record/ingest.ts";
 import { RawStore } from "./record/raw.ts";
@@ -176,8 +176,8 @@ async function shutdown(code: number): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info("daemon exit", { code });
-  // 结果返回后 run 窗口在后台关：等它们关完，最多 2 秒，别留下 speedrun 的组
-  await Promise.race([drainRuns().catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
+  // 结果返回后 run 窗口在后台关，并顺手清掉跨 run 暖页池：等它们关完，最多 2 秒，别留下 speedrun 的组
+  await Promise.race([Promise.all([drainRuns(), win.disposePool()]).catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
   try { ingest.flush(); index.flush(); log.close(); } catch (error) { warnCatch("flush on exit")(error); }
   extSocket?.destroy();
   owned?.release(); // 只删 inode 还是自己的 socket 文件
@@ -239,6 +239,7 @@ export async function runDaemon(): Promise<void> {
   log.open();
   try { debug.closeStaleMeta(); } catch (error) { warnCatch("close stale debug meta")(error); }
   try { syncActionLib(); } catch (error) { warnCatch("sync action lib")(error); }
+  try { syncActionIndex(log.dir); } catch (error) { warnCatch("sync action index")(error); }
   loadAdblockEngine().then(setAdblock).catch(warnCatch("adblock engine"));
   // 没有扩展连接、也没有命令请求超过 DAEMON_IDLE_EXIT_MS 就退出；下次需要时由 relay 或 CLI 重新拉起
   // 日志按窗口目录淘汰（run 窗口只留最近的；debug 窗口先只删响应体、页面和截图的旧文件，再删整个旧窗口；开着的和 endpoint 样本不动）

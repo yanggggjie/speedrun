@@ -107,16 +107,17 @@ export function coerceParams(file: string, params: Record<string, unknown>): { p
 /** spr run 自己用的参数名，action 不能用。 */
 const RESERVED_PARAMS = new Set(["help", "eval", "timeout"]);
 
-/** 对照文件头的 @param 检查：缺必填、传了没声明的参数都返回说明；通过返回 undefined。 */
+/** 对照文件头的 @param 检查：缺必填、传了没声明的参数都返回说明（附带类型和必填标记，免得再去读文件）；通过返回 undefined。 */
 export function checkParams(file: string, params: Record<string, unknown>): string | undefined {
   const specs = paramSpecs(file);
   const reserved = specs.filter((spec) => RESERVED_PARAMS.has(spec.name));
   if (reserved.length) return `参数名 ${reserved.map((spec) => spec.name).join("、")} 被 spr run 占用：在 action 文件里换个参数名`;
   const known = new Set(specs.map((spec) => spec.name));
   const unknown = Object.keys(params).filter((name) => !known.has(name));
-  if (unknown.length) return `没有这些参数：${unknown.map((name) => `--${name}`).join("、")}；可用：${specs.map((spec) => `--${spec.name}`).join("、") || "（无）"}`;
+  const fmtSpec = (s: ParamSpec): string => `--${s.name}${s.optional ? "?" : ""}${s.type !== "string" ? `:${s.type}` : ""}`;
+  if (unknown.length) return `没有这些参数：${unknown.map((name) => `--${name}`).join("、")}；可用：${specs.map(fmtSpec).join("、") || "（无）"}`;
   const missing = specs.filter((spec) => !spec.optional && !(spec.name in params));
-  if (missing.length) return `缺少必填参数：${missing.map((spec) => `--${spec.name}（${spec.description}）`).join("、")}`;
+  if (missing.length) return `缺少必填参数：${missing.map((spec) => `${fmtSpec(spec)}${spec.description ? `（${spec.description}）` : ""}`).join("、")}`;
   return undefined;
 }
 
@@ -136,14 +137,52 @@ function siteDirs(actionDir: string): string[] {
   return fs.readdirSync(actionDir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => e.name).sort();
 }
 
-/** 按名字在各站点目录里找 action（名字全局唯一）。 */
-export function findAction(actionDir: string, name: string): { file: string; site: string } | undefined {
-  if (!ACTION_NAME.test(name)) return undefined;
-  for (const site of siteDirs(actionDir)) {
-    const file = path.join(siteDirOf(actionDir, site), `${name}.js`);
-    if (fs.existsSync(file)) return { file, site };
+export type ResolvedAction =
+  | { ok: true; file: string; site: string; name: string }
+  | { ok: false; kind: "not-found" }
+  | { ok: false; kind: "ambiguous"; sites: string[] };
+
+/**
+ * 解析 action：支持裸名（全局唯一）或 `<site>/<name>` 显式指定站点。
+ * 裸名在多个站点目录同时出现时返回 ambiguous，不再静默遮蔽靠后的站点。
+ */
+export function resolveAction(actionDir: string, rawName: string): ResolvedAction {
+  const slash = rawName.indexOf("/");
+  if (slash > 0 && slash === rawName.lastIndexOf("/")) {
+    const rawSite = rawName.slice(0, slash);
+    const base = rawName.slice(slash + 1);
+    if (!rawSite || rawSite.includes("..") || !ACTION_NAME.test(base)) return { ok: false, kind: "not-found" };
+    const site = siteDirName(rawSite);
+    const file = path.join(actionDir, site, `${base}.js`);
+    return fs.existsSync(file) ? { ok: true, file, site, name: base } : { ok: false, kind: "not-found" };
   }
-  return undefined;
+  if (!ACTION_NAME.test(rawName)) return { ok: false, kind: "not-found" };
+  const matches: Array<{ file: string; site: string }> = [];
+  for (const site of siteDirs(actionDir)) {
+    const file = path.join(siteDirOf(actionDir, site), `${rawName}.js`);
+    if (fs.existsSync(file)) matches.push({ file, site });
+  }
+  if (matches.length === 0) return { ok: false, kind: "not-found" };
+  if (matches.length === 1) return { ok: true, file: matches[0]!.file, site: matches[0]!.site, name: rawName };
+  return { ok: false, kind: "ambiguous", sites: matches.map((m) => m.site) };
+}
+
+/** 扫描跨站点重名的 action（会导致裸名歧义）。 */
+export function duplicateActions(actionDir: string): Array<{ name: string; sites: string[] }> {
+  const byName = new Map<string, string[]>();
+  for (const site of siteDirs(actionDir)) {
+    const dir = siteDirOf(actionDir, site);
+    for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".js")).sort()) {
+      const name = f.slice(0, -3);
+      const list = byName.get(name) ?? [];
+      list.push(site);
+      byName.set(name, list);
+    }
+  }
+  return [...byName.entries()]
+    .filter(([, sites]) => sites.length > 1)
+    .map(([name, sites]) => ({ name, sites }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /** 列出 action；给了 site 就只列这个站点的，否则列所有站点的。 */
@@ -200,4 +239,84 @@ export function coveredEndpoints(actionDir: string, site: string): Map<string, s
 /** 还没验证的 draft（@status draft）。 */
 export function draftActions(actionDir: string): ActionSummary[] {
   return listActions(actionDir).filter((t) => t.status === "draft");
+}
+
+/** 单行紧凑签名，供 INDEX.md、`spr ls` 和 not-defined 相似推荐复用。 */
+export function formatActionLine(a: ActionSummary): string {
+  const ps = a.params.map((raw) => {
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)(\?)?(?::(string|number|boolean|json))?(\?)?/.exec(raw);
+    if (!m) return raw.split(/\s+/)[0]!;
+    return `--${m[1]}${m[2] || m[4] ? "?" : ""}${m[3] && m[3] !== "string" ? `:${m[3]}` : ""}`;
+  });
+  const flags = [a.write ? "@write" : "", a.status !== "verified" ? `@${a.status}` : ""].filter(Boolean).join(" ");
+  const desc = a.description.replace(/\s+/g, " ").slice(0, 60);
+  return `${a.site ?? "?"} | ${a.name} | ${ps.join(", ") || "(无参)"}${flags ? ` | ${flags}` : ""}${desc ? ` | ${desc}` : ""}`;
+}
+
+/** 按关键词过滤全库 action（匹配站点、名称、描述、参数、endpoint）。 */
+export function searchActions(actionDir: string, query?: string): ActionSummary[] {
+  const all = listActions(actionDir);
+  if (!query?.trim()) return all;
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return all.filter((a) => {
+    const hay = `${a.site ?? ""} ${a.name} ${a.description} ${a.params.join(" ")} ${a.endpoints.join(" ")}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+}
+
+function editDistance(a: string, b: string): number {
+  const m = a.length, n = b.length;
+  const dp = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0]!;
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const cur = dp[j]!;
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j]!, dp[j - 1]!);
+      prev = cur;
+    }
+  }
+  return dp[n]!;
+}
+
+/** 名字未命中时推荐最相近的 action（前缀/包含/词段重合 + 编辑距离）。 */
+export function similarActions(actionDir: string, name: string, limit = 5): ActionSummary[] {
+  const trimmed = name.trim().toLowerCase();
+  const q = trimmed.includes("/") ? trimmed.slice(trimmed.lastIndexOf("/") + 1) : trimmed;
+  if (!q) return [];
+  const qTokens = new Set(q.split("-").filter(Boolean));
+  const scored: Array<{ a: ActionSummary; score: number }> = [];
+  for (const a of listActions(actionDir)) {
+    const n = a.name.toLowerCase();
+    let score = 0;
+    if (n.includes(q) || q.includes(n)) score += 60;
+    const nTokens = n.split("-").filter(Boolean);
+    for (const t of nTokens) {
+      if (qTokens.has(t)) score += 25;
+      else if ([...qTokens].some((qt) => t.startsWith(qt) || qt.startsWith(t))) score += 10;
+    }
+    const dist = editDistance(q, n);
+    if (dist <= Math.max(3, Math.floor(Math.max(q.length, n.length) * 0.45))) score += Math.max(0, 30 - dist * 5);
+    if (score > 0) scored.push({ a, score });
+  }
+  return scored.sort((x, y) => y.score - x.score || x.a.name.localeCompare(y.a.name)).slice(0, limit).map((x) => x.a);
+}
+
+/** 自动生成紧凑单文件索引 ~/.speedrun/action/INDEX.md（内容有变才写盘），供 agent 一跳拿齐名字和参数签名。 */
+export function syncActionIndex(actionDir: string): string {
+  const file = path.join(actionDir, "INDEX.md");
+  if (!fs.existsSync(actionDir)) return file;
+  const all = listActions(actionDir);
+  const content = [
+    `# speedrun action index (${all.length})`,
+    `<!-- 自动生成；直接 spr ls [关键词] 或 rg 本文件拿名字和参数，不必逐个打开 .js 文件 -->`,
+    `site | name | params | flags | description`,
+    ...all.map(formatActionLine),
+    "",
+  ].join("\n");
+  try {
+    if (fs.existsSync(file) && fs.readFileSync(file, "utf8") === content) return file;
+  } catch { /* 重写 */ }
+  fs.writeFileSync(file, content, "utf8");
+  return file;
 }
