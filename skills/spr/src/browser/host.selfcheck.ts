@@ -92,14 +92,27 @@ assert.equal((await qHost.quiet(q, 2000)).settled, true); assert.ok(Date.now() -
 arrive = false; t1 = Date.now();
 assert.equal((await qHost.quiet(q, 300)).settled, false); assert.ok(Date.now() - t1 < 1000, "到不齐不超过上限");
 
-// waitRequest：只拿登记之后、本窗口里方法和 endpoint 对得上的那一个；别的窗口、别的 endpoint、登记之前的都不算（拿错了会静默返回错误的数据）
+// waitRequest / waitMessage：只拿登记之后、本会话当前独占标签页里对得上的那一个；别的窗口、同窗口并发兄弟标签页、未绑定/fetchOnly 暖页、别的 endpoint、登记之前的都不算（拿错了会静默返回错误的数据）
 let emit: (r: Record<string, unknown>) => void = () => {};
-const wHost = new RunHost({ link, win, ingest: { ...ingest, onRequest: (fn: typeof emit) => { emit = fn; return () => {}; } }, raw } as never);
+let emitMsg: (m: Record<string, unknown>) => void = () => {};
+const wHost = new RunHost({
+  link,
+  win,
+  ingest: {
+    ...ingest,
+    sanitizer: { url: (u: string) => ({ bareUrl: u }) },
+    onRequest: (fn: typeof emit) => { emit = fn; return () => {}; },
+    onMessage: (fn: typeof emitMsg) => { emitMsg = fn; return () => {}; },
+  },
+  raw,
+} as never);
 const w = new Session("w-20261102-120000");
-const req = (win: string, method: string, url: string, body: string) => ({ seq: 1, win, tab: 1, method, url, endpoint: `${method} ${new URL(url).pathname}`, status: 200, body });
+w.tab = 1;
+const req = (win: string, method: string, url: string, body: string, tab = 1) => ({ seq: 1, win, tab, method, url, endpoint: `${method} ${new URL(url).pathname}`, status: 200, body });
 emit(req(w.key, "POST", "https://a.com/api/list", "登记之前的"));
 const { id } = await wHost.op(w, "waitStart", { endpoint: "POST /api/list" }) as { id: number };
 emit(req("other-window", "POST", "https://a.com/api/list", "别的窗口的"));
+emit(req(w.key, "POST", "https://a.com/api/list", "同窗口别的标签页的", 2));
 emit(req(w.key, "GET", "https://a.com/api/list", "方法不对"));
 emit(req(w.key, "POST", "https://a.com/api/other", "endpoint 不对"));
 emit(req(w.key, "POST", "https://a.com/api/list?x=1", "要的这个"));
@@ -110,7 +123,35 @@ emit(req(w.key, "GET", "https://a.com/api/items/42", "带 id 的"));
 assert.equal((await wHost.op(w, "waitEnd", { id: id2 }) as { text: string }).text, "带 id 的", ":id 匹配一段");
 const { id: id3 } = await wHost.op(w, "waitStart", { endpoint: "POST /api/none" }) as { id: number };
 emit(req(w.key, "POST", "https://a.com/api/x", ""));
+emit(req(w.key, "POST", "https://a.com/api/sibling-noise", "", 2));
 await assert.rejects(wHost.op(w, "waitEnd", { id: id3, timeout: 50 }), /没等到 POST \/api\/none.*POST \/api\/x/, "超时报错并列出实际发出的请求");
+
+// 同窗口并发两个会话等同一个 endpoint：各自只收自己 tab 的响应；未绑定/fetchOnly 状态的会话不能抢走已绑定兄弟 tab 的响应
+{
+  const s1 = new Session("w-concurrent");
+  const s2 = new Session("w-concurrent");
+  const { id: c1 } = await wHost.op(s1, "waitStart", { endpoint: "GET /api/search" }) as { id: number };
+  const { id: c2 } = await wHost.op(s2, "waitStart", { endpoint: "GET /api/search" }) as { id: number };
+  s1.tab = 11;
+  // s2 尚未绑定 tab（模拟 navigate 仍在 bind 中）或仍在 fetchOnly 暖页，此时 tab 11 发出响应，只能命中 s1，不能串台给 s2
+  emit(req("w-concurrent", "GET", "https://a.com/api/search?q=rust", "rust-result", 11));
+  s2.tab = 11;
+  s2.fetchOnly = true;
+  emit(req("w-concurrent", "GET", "https://a.com/api/search?q=warm", "warm-noise", 11));
+  s2.tab = 12;
+  s2.fetchOnly = false;
+  emit(req("w-concurrent", "GET", "https://a.com/api/search?q=ts", "ts-result", 12));
+  assert.equal((await wHost.op(s1, "waitEnd", { id: c1 }) as { text: string }).text, "rust-result", "s1 只收 tab 11 的响应");
+  assert.equal((await wHost.op(s2, "waitEnd", { id: c2 }) as { text: string }).text, "ts-result", "s2 不抢 tab 11，只收自己 tab 12 的响应");
+
+  // waitMessage 同窗口并发也按 tab 隔离
+  const { id: m1 } = await wHost.op(s1, "messageStart", { url: "/ws/feed" }) as { id: number };
+  const { id: m2 } = await wHost.op(s2, "messageStart", { url: "/ws/feed" }) as { id: number };
+  emitMsg({ win: "w-concurrent", tab: 12, url: "wss://a.com/ws/feed", channel: "ws", data: "msg-12" });
+  emitMsg({ win: "w-concurrent", tab: 11, url: "wss://a.com/ws/feed", channel: "ws", data: "msg-11" });
+  assert.equal((await wHost.op(s1, "messageEnd", { id: m1 }) as { data: string }).data, "msg-11", "waitMessage s1 只收 tab 11");
+  assert.equal((await wHost.op(s2, "messageEnd", { id: m2 }) as { data: string }).data, "msg-12", "waitMessage s2 只收 tab 12");
+}
 
 // 暖页框架级懒升级：robots.txt 缺 authRead Cookie / 撞跨域 SSO 302（authRedirect）时自动驱逐坏暖页并升到真实页重试；写请求不自动重发；落登录页明确报错
 {
@@ -228,5 +269,39 @@ await assert.rejects(wHost.op(w, "waitEnd", { id: id3, timeout: 50 }), /没等�
   const rF = await eHost2.op(sF, "request", { url: "https://stale-warm.example.com/api/data" }) as { status: number };
   assert.equal(rF.status, 200, "暖页 executeScript 抛权限错（未发出 fetch）时自动升级到 origin/ 并成功");
   assert.equal(gotos.at(-1), "https://stale-warm.example.com/");
+}
+
+// 点击遮挡 / disabled 硬失败：默认不发出 CDP input；传 force: true 才放行；hover 不拦截
+{
+  let sentInputs = 0;
+  let pointRes: Record<string, unknown> = { x: 10, y: 20, target: { tag: "button", text: "提交" }, loc: { role: "button", name: "提交" }, covered: '<div#overlay> "Cookie 遮罩层"' };
+  const cLink = {
+    request: async (name: string, args: Record<string, unknown>) => {
+      if (name === "tabs") return { tabs: [{ tabId: 31, url: "https://a.com/", title: "A" }] };
+      if (name === "call" && args.fn === "point") return { v: pointRes };
+      if (name === "input") { sentInputs++; return {}; }
+      return {};
+    },
+  };
+  const cHost = new RunHost({ link: cLink, win, ingest, raw } as never);
+  const cs = new Session("click-guard");
+  cs.tab = 31;
+  cs.origin = "https://a.com";
+
+  await assert.rejects(cHost.op(cs, "input", { action: "left_click", ref: "ref_1" }), /被 <div#overlay>.*遮挡，未发送点击/, "被遮挡时拒绝发送点击");
+  assert.equal(sentInputs, 0, "被遮挡时绝对不发 CDP input");
+
+  await cHost.op(cs, "input", { action: "left_click", ref: "ref_1", force: true });
+  assert.equal(sentInputs, 1, "传 force: true 时放行点击");
+
+  await cHost.op(cs, "input", { action: "hover", ref: "ref_1" });
+  assert.equal(sentInputs, 2, "hover 不被遮挡策略拦截");
+
+  pointRes = { x: 10, y: 20, target: { tag: "button", text: "禁用" }, disabled: true };
+  await assert.rejects(cHost.op(cs, "input", { action: "left_click", ref: "ref_2" }), /已被禁用（disabled），未发送点击/, "disabled 按钮拒绝点击");
+  assert.equal(sentInputs, 2, "disabled 时绝对不发 CDP input");
+
+  await cHost.op(cs, "input", { action: "left_click", ref: "ref_2", force: true });
+  assert.equal(sentInputs, 3, "disabled 传 force: true 时放行");
 }
 console.log("host selfcheck ok");

@@ -151,7 +151,7 @@ async function openWindow(name: string, url: string, ctx: Ctx, out: Output, mode
     if (mode === "test") ctx.log.removeWindow(w.id);
     throw error;
   }
-  const brief = await pageBriefLines(ctx, sess);
+  const brief = await pageBriefLines(ctx, sess, w.id, true);
   const site = normalizeSite(siteOfUrl(opened?.url ?? url)) || initialSite;
   out.rec.site = site;
   if (mode === "test") {
@@ -275,13 +275,72 @@ function extractPageBrief(opts: { textMax?: number; maxControls?: number }): Pag
   };
 }
 
-/** 操作完自动附带的紧凑页面视图（~6ms）：让主 agent 不必再额外跑一轮 get_page_text / read_page。 */
-async function pageBriefLines(ctx: Ctx, sess: Session): Promise<string[]> {
+const lastBriefs = new Map<string, PageBrief>();
+const MAX_LAST_BRIEFS = 50;
+
+function rememberBrief(winId: string, b: PageBrief): void {
+  lastBriefs.delete(winId);
+  lastBriefs.set(winId, b);
+  if (lastBriefs.size > MAX_LAST_BRIEFS) lastBriefs.delete(lastBriefs.keys().next().value as string);
+}
+
+/** 同页连续操作的纯增量对比：无变化返回 1 行提示；小变化只列增量；大幅重绘返回 null 退回完整视图。 */
+export function diffPageBrief(prev: PageBrief, cur: PageBrief): string[] | null {
+  if (prev.url !== cur.url) return null;
+  const dialogChanged = (prev.dialogText ?? "") !== (cur.dialogText ?? "");
+  const prevCtrl = new Set(prev.controls);
+  const curCtrl = new Set(cur.controls);
+  const addedCtrl = cur.controls.filter((c) => !prevCtrl.has(c));
+  const removedCtrl = prev.controls.filter((c) => !curCtrl.has(c));
+  const linesOf = (t: string): string[] => t.split("\n").map((l) => l.trim()).filter(Boolean);
+  const prevLines = linesOf(prev.text);
+  const curLines = linesOf(cur.text);
+  const prevLineSet = new Set(prevLines);
+  const curLineSet = new Set(curLines);
+  const addedLines = curLines.filter((l) => !prevLineSet.has(l));
+  const removedLines = prevLines.filter((l) => !curLineSet.has(l));
+
+  if (!dialogChanged && !addedCtrl.length && !removedCtrl.length && !addedLines.length && !removedLines.length) {
+    return [`页面无可见变化（正文与 ${cur.totalControls} 个可交互元素未变；需全量视图用 read_page 或 get_page_text）`];
+  }
+  // SPA 同 URL 大面积换屏时直接退回完整摘要，避免增量反而更长
+  if ((cur.controls.length >= 4 && addedCtrl.length > cur.controls.length * 0.6) || addedLines.join("\n").length > 800) {
+    return null;
+  }
+  const inner: string[] = [];
+  if (dialogChanged) {
+    inner.push(cur.dialogText ? `弹窗内容：\n${cur.dialogText}` : "弹窗已关闭");
+  }
+  if (addedLines.length || removedLines.length) {
+    const shown = [
+      ...addedLines.slice(0, 12).map((l) => `  + ${l}`),
+      ...removedLines.slice(0, 6).map((l) => `  - ${l}`),
+    ];
+    inner.push(`正文变化（+${addedLines.length} / -${removedLines.length} 行）：\n${shown.join("\n")}`);
+  }
+  if (addedCtrl.length || removedCtrl.length) {
+    const shown = [
+      ...addedCtrl.slice(0, 15).map((c) => `  + ${c}`),
+      ...removedCtrl.slice(0, 10).map((c) => `  - ${c}`),
+    ];
+    inner.push(`可交互元素变化（+${addedCtrl.length} / -${removedCtrl.length}，当前共 ${cur.totalControls} 个）：\n${shown.join("\n")}`);
+  }
+  return pageContent(inner);
+}
+
+/** 操作完自动附带的紧凑页面视图（~6ms）：首次/换页给全量摘要，同页连续操作自动给增量变化。 */
+async function pageBriefLines(ctx: Ctx, sess: Session, winId?: string, full = false): Promise<string[]> {
   if (sess.tab === undefined) return [];
   let b: PageBrief | null | undefined;
   try { b = (await ctx.host.peek(sess, extractPageBrief as never, [{ textMax: 1200, maxControls: 25 }])) as PageBrief | null | undefined; }
   catch { return []; }
   if (!b || (!b.text && !b.dialogText && !b.controls.length)) return [];
+  const prev = winId && !full ? lastBriefs.get(winId) : undefined;
+  if (winId) rememberBrief(winId, b);
+  if (prev) {
+    const delta = diffPageBrief(prev, b);
+    if (delta) return delta;
+  }
   const inner: string[] = [];
   if (b.dialogText) inner.push(`弹窗内容：\n${b.dialogText}`);
   if (b.text) inner.push(`正文摘要（${b.text.length}/${b.total} 字，取自 ${b.source}${b.total > b.text.length ? "；完整正文用 get_page_text" : ""}）：\n${b.text}`);
@@ -305,7 +364,7 @@ async function snapshotPage(ctx: Ctx, w: DebugWindow, sess: Session): Promise<vo
 
 const SPECS: Record<string, ArgSpec> = {
   navigate: { switches: ["close"] },
-  computer: { values: ["scale", "modifiers", "repeat", "ref", "to", "find"], switches: ["close"] },
+  computer: { values: ["scale", "modifiers", "repeat", "ref", "to", "find"], switches: ["close", "force"] },
   form_input: { values: ["find"], switches: ["close"] },
   read_page: { values: ["filter", "depth", "ref", "max-chars"] },
   find: { values: [] },
@@ -404,7 +463,7 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
   let computer: ComputerCmd | undefined;
   if (sub === "computer") {
     if (a.rest[0]) out.rec.sub = a.rest[0];
-    const parsed = parseComputer(a.rest, { scale: valueOf(a, "scale"), modifiers: valueOf(a, "modifiers"), repeat: valueOf(a, "repeat"), ref: valueOf(a, "ref"), to: valueOf(a, "to"), find: valueOf(a, "find") });
+    const parsed = parseComputer(a.rest, { scale: valueOf(a, "scale"), modifiers: valueOf(a, "modifiers"), repeat: valueOf(a, "repeat"), ref: valueOf(a, "ref"), to: valueOf(a, "to"), find: valueOf(a, "find"), force: a.switches?.has("force") === true });
     if ("error" in parsed) return out.usage(parsed.error);
     computer = parsed.cmd;
     out.rec.sub = computer.action;
@@ -636,7 +695,7 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
   if (mode === "debug" && counted && (sub === "navigate" || w.ops === 1 || navigated)) await snapshotPage(ctx, w, sess);
   body.push(q.settled ? `稳定：页面已安静，等了 ${(q.waitedMs / 1000).toFixed(1)}s` : `稳定：等了 ${(q.waitedMs / 1000).toFixed(1)}s 页面还在变化（晚到的请求用 computer wait 等一会儿再看）`);
   if (computer?.action === "scroll") body.push(`截图：${(await shotFile("scroll")).file}（滚动之后的样子）`);
-  const brief = await pageBriefLines(ctx, sess);
+  const brief = await pageBriefLines(ctx, sess, w.id, sub === "navigate" || navigated);
   if (mode === "test") {
     const health = collectTestHealth(ctx, w, out);
     ctx.debug.save(w);
@@ -1013,13 +1072,14 @@ export type ComputerCmd = {
   direction?: string; amount?: number;
   region?: number[]; scale?: number; seconds?: number;
   mods?: Record<string, boolean>;
+  force?: boolean;
 };
 
 const NUM = /^-?\d+(\.\d+)?$/;
 export const ACTIONS = ["screenshot", "zoom", "left_click", "right_click", "double_click", "triple_click", "hover", "left_click_drag", "type", "key", "scroll", "scroll_to", "wait"];
 const MOD_NAMES: Record<string, string> = { cmd: "cmd", command: "cmd", meta: "cmd", ctrl: "ctrl", control: "ctrl", alt: "alt", option: "alt", shift: "shift" };
 
-export function parseComputer(args: string[], opts: { scale?: string; modifiers?: string; repeat?: string; ref?: string; to?: string; find?: string } = {}): { cmd: ComputerCmd } | { error: string } {
+export function parseComputer(args: string[], opts: { scale?: string; modifiers?: string; repeat?: string; ref?: string; to?: string; find?: string; force?: boolean } = {}): { cmd: ComputerCmd } | { error: string } {
   const [action, ...rest] = args;
   const usage = (u: string, withCoords = false): { error: string } => ({
     error: `用法：spr debug <名> computer ${u}${withCoords ? `（坐标取自截图，CSS 像素，左上角 (0,0)；或用 --ref ref_N / --find "<查询>"）` : ""}`,
@@ -1038,7 +1098,7 @@ export function parseComputer(args: string[], opts: { scale?: string; modifiers?
   }
   const scale = opts.scale === undefined ? undefined : Number(opts.scale);
   if (scale !== undefined && !(scale > 0 && scale <= 1)) return { error: "--scale 要是 0 到 1 之间的数，如 0.5" };
-  const withMods = (cmd: ComputerCmd): { cmd: ComputerCmd } => ({ cmd: mods ? { ...cmd, mods } : cmd });
+  const withMods = (cmd: ComputerCmd): { cmd: ComputerCmd } => ({ cmd: { ...cmd, ...(mods ? { mods } : {}), ...(opts.force ? { force: true } : {}) } });
   switch (action) {
     case "screenshot": return rest.length ? usage("screenshot [--scale 0.5]") : { cmd: { action, ...(scale ? { scale } : {}) } };
     case "zoom": {

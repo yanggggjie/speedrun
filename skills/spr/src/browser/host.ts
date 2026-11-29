@@ -48,8 +48,8 @@ export type FailurePage = { url: string; title: string; screenshot?: string };
 export type RunPerf = { openMs: number; navMs: number; reqMs: number; domMs: number };
 export type RunOps = { nav: number; req: number; dom: number; eval: number };
 
-type Wait = { key: string; method: string; path: string; pattern: RegExp; others: string[]; hit?: SeenRequest; resolve?: (r: SeenRequest | undefined) => void };
-type MessageWait = { key: string; url: string; match?: string; hit?: SeenMessage; resolve?: (m: SeenMessage | undefined) => void };
+type Wait = { session: Session; method: string; path: string; pattern: RegExp; others: string[]; hit?: SeenRequest; resolve?: (r: SeenRequest | undefined) => void };
+type MessageWait = { session: Session; url: string; match?: string; hit?: SeenMessage; resolve?: (m: SeenMessage | undefined) => void };
 /** 不算进「已发出的非 GET 请求」的方法。 */
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const pathOf = (url: string): string => { try { return new URL(url).pathname; } catch { return url.split("?")[0]!; } };
@@ -85,12 +85,12 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string, signal?: AbortS
 export class RunHost {
   private readonly d: HostDeps;
   private readonly byTab = new Map<number, Session>();
-  /** waitRequest 登记的等待：只收登记之后、这个 agent 窗口里发出的请求。 */
+  /** waitRequest 登记的等待：只收登记之后、这个会话当前独占标签页里发出的请求（同窗口并发 action 各自隔离）。 */
   private readonly waits = new Map<number, Wait>();
   private nextWait = 1;
   /** 这个窗口里被拦下的系统弹窗（离开确认、alert、confirm、prompt）：run 结束时列给 agent。 */
   private readonly dialogs = new Map<string, string[]>();
-  /** waitMessage 登记的等待：只收登记之后、这个窗口收到的 WebSocket 和事件流消息。 */
+  /** waitMessage 登记的等待：只收登记之后、这个会话当前独占标签页收到的 WebSocket 和事件流消息。 */
   private readonly messageWaits = new Map<number, MessageWait>();
   /** 正在统计非 GET 请求的窗口（run 窗口的名字）：direct 是 request() 主动发的，page 是页面加载或交互自发触发的。 */
   private readonly sent = new Map<string, { direct: Map<string, number>; page: Map<string, number> }>();
@@ -149,7 +149,7 @@ export class RunHost {
   private seen(r: SeenRequest): void {
     if (!r.noise) this.noteSent(r.win, r.method, r.endpoint, "page");
     for (const w of this.waits.values()) {
-      if (w.key !== r.win) continue;
+      if (w.session.key !== r.win || w.session.fetchOnly || w.session.tab !== r.tab) continue;
       if (!r.noise) w.others.push(r.endpoint); // 超时时列给 agent 看的，命中广告规则的不列
       if (w.hit || r.method !== w.method || !(r.endpoint === `${w.method} ${w.path}` || w.pattern.test(pathOf(r.url)))) continue;
       w.hit = r;
@@ -167,15 +167,15 @@ export class RunHost {
 
   private heard(m: SeenMessage): void {
     for (const w of this.messageWaits.values()) {
-      if (w.hit || w.key !== m.win || !m.url.includes(w.url) || (w.match !== undefined && !m.data.includes(w.match))) continue;
+      if (w.hit || w.session.key !== m.win || w.session.fetchOnly || w.session.tab !== m.tab || !m.url.includes(w.url) || (w.match !== undefined && !m.data.includes(w.match))) continue;
       w.hit = m;
       w.resolve?.(m);
     }
   }
 
-  private async messageEnd(a: { id: number; timeout?: number }): Promise<{ url: string; channel: string; data: string }> {
+  private async messageEnd(s: Session, a: { id: number; timeout?: number }): Promise<{ url: string; channel: string; data: string }> {
     const w = this.messageWaits.get(Number(a.id));
-    if (!w) throw new Error("waitMessage 的等待已经结束");
+    if (!w || w.session !== s) throw new Error("waitMessage 的等待已经结束");
     const ms = a.timeout ?? WAIT_REQUEST_MS;
     try {
       const m = w.hit ?? await new Promise<SeenMessage | undefined>((resolve) => { w.resolve = resolve; setTimeout(() => resolve(undefined), ms); });
@@ -259,8 +259,8 @@ export class RunHost {
 
   async end(target: Session | string): Promise<void> {
     const key = typeof target === "string" ? target : target.key;
-    for (const [id, w] of this.waits) if (w.key === key) { this.waits.delete(id); w.resolve?.(undefined); } // action 中途失败没等完的
-    for (const [id, w] of this.messageWaits) if (w.key === key) { this.messageWaits.delete(id); w.resolve?.(undefined); }
+    for (const [id, w] of this.waits) if (w.session.key === key) { this.waits.delete(id); w.resolve?.(undefined); } // action 中途失败没等完的
+    for (const [id, w] of this.messageWaits) if (w.session.key === key) { this.messageWaits.delete(id); w.resolve?.(undefined); }
     if (typeof target !== "string") this.releaseTab(target);
     for (const [tab, sess] of this.byTab) if (sess.key === key) this.byTab.delete(tab);
     // 窗口关掉（run 结束、debug close）：这个窗口的原始请求一起清掉
@@ -328,8 +328,8 @@ export class RunHost {
       case "waitStart": return this.waitStart(s, a);
       case "waitEnd": return timed(this.waitEnd(s, a), "reqMs", "req");
       case "waitCancel": { this.waits.delete(Number(a.id)); return {}; }
-      case "messageStart": { const id = this.nextWait++; this.messageWaits.set(id, { key: s.key, url: String(a.url), ...(a.match !== undefined ? { match: String(a.match) } : {}) }); return { id }; }
-      case "messageEnd": return timed(this.messageEnd(a), "reqMs", "req");
+      case "messageStart": { const id = this.nextWait++; this.messageWaits.set(id, { session: s, url: String(a.url), ...(a.match !== undefined ? { match: String(a.match) } : {}) }); return { id }; }
+      case "messageEnd": return timed(this.messageEnd(s, a), "reqMs", "req");
       case "messageCancel": { this.messageWaits.delete(Number(a.id)); return {}; }
       case "eval": {
         const tab = this.page(s);
@@ -348,14 +348,14 @@ export class RunHost {
     const method = m[1]!.toUpperCase(), path = m[2]!.split("?")[0]!;
     const pattern = new RegExp(`^${path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/:id/g, "[^/]+")}$`);
     const id = this.nextWait++;
-    this.waits.set(id, { key: s.key, method, path, pattern, others: [] });
+    this.waits.set(id, { session: s, method, path, pattern, others: [] });
     return { id };
   }
 
   /** 等登记的请求出现，返回它的原始响应；超时报错并列出这段时间发出了哪些请求。 */
   private async waitEnd(s: Session, a: { id: number; timeout?: number }): Promise<unknown> {
     const w = this.waits.get(Number(a.id));
-    if (!w || w.key !== s.key) throw new Error("waitRequest 的等待已经失效");
+    if (!w || w.session !== s) throw new Error("waitRequest 的等待已经失效");
     const ms = a.timeout ?? WAIT_REQUEST_MS;
     const done = s.tab !== undefined ? this.d.win.busy(s.tab) : () => {}; // 等请求期间页面要一直在渲染
     try {
@@ -662,13 +662,18 @@ export class RunHost {
     return this.log(tab, action, String(target), detail, async () => {
       const before = mayNavigate ? (await urlNow())?.url : undefined;
       const res: any = {};
-      const pointAt = async (t: Record<string, unknown>) => (await withTimeout(this.callTab(tab, "point", [t]), (a.timeout ?? 10_000) + 5_000, "找元素")) as { x: number; y: number; target?: unknown; loc?: unknown; warning?: string; covered?: string; scrolled?: boolean };
+      const pointAt = async (t: Record<string, unknown>) => (await withTimeout(this.callTab(tab, "point", [t]), (a.timeout ?? 10_000) + 5_000, "找元素")) as { x: number; y: number; target?: unknown; loc?: unknown; warning?: string; covered?: string; disabled?: boolean; scrolled?: boolean };
       const keep = (p: { target?: unknown; loc?: unknown; warning?: string; covered?: string; scrolled?: boolean }) => Object.assign(res, { target: p.target, loc: p.loc, ...(p.warning ? { warning: p.warning } : {}), ...(p.covered ? { covered: p.covered } : {}), ...(p.scrolled ? { scrolled: true } : {}) });
       try {
         switch (action) {
           case "left_click": case "right_click": case "double_click": case "triple_click": case "hover": {
             const p = await pointAt(to(a));
             keep(p);
+            const strictClick = action === "left_click" || action === "double_click" || action === "triple_click";
+            if (strictClick && !a.force && (a.ref || a.loc !== undefined)) {
+              if (p.disabled) throw new Error("目标已被禁用（disabled），未发送点击；确认要强制点击请加 --force 或 { force: true }");
+              if (p.covered) throw new Error(`目标被 ${p.covered} 遮挡，未发送点击：先关闭或点开遮挡元素；确认要强制点击请加 --force 或 { force: true }`);
+            }
             await send({ action, x: p.x, y: p.y, mods: a.mods });
             break;
           }

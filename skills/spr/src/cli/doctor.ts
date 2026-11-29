@@ -1,11 +1,12 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { SESSION_DIR, SESSION_SOCK, DATA_HOME } from "../utils/constants.ts";
 import { ping as pingDaemon } from "../session/client.ts";
 import { connectable } from "../session/server.ts";
 import { WindowLog } from "../record/windowlog.ts";
 import { duplicateActions } from "../run/actions.ts";
-import { readVersion } from "../store/version.ts";
+import { computeVersion, readVersion } from "../store/version.ts";
 import { chromeRunning } from "../browser/connect.ts";
 import { ABI } from "../browser/extension.ts";
 import { EXTENSION_ID, DAEMON_ENTRY, RELAY_ENTRY, launcherPath, manifestPath, nativeHostInstalled } from "../native-messaging-host/install.ts";
@@ -116,7 +117,7 @@ async function collectChecks(): Promise<Check[]> {
   });
 
   // 版本：运行中的 daemon 和已加载的扩展是不是部署目录里的最新版本。不影响退出码。
-  const installed = readVersion();
+  const installed = readVersion(srcPath);
   if (installed && ping) {
     // 旧 daemon 的 ping 里没有 build，显示成"(无)"，同样算和已安装的不同。
     // 换代码只在 setup.js 或 spr daemon restart 时发生，不是哪条命令自动做的。
@@ -138,6 +139,37 @@ async function collectChecks(): Promise<Check[]> {
       detail: ping.abi === ABI ? `ABI ${ABI}` : `扩展的 ABI 是 ${ping.abi ?? "无"}，需要 ${ABI}`,
       fix: "在 chrome://extensions 里刷新 speedrun 扩展",
     });
+  }
+
+  // 已安装 skill 目录与 ~/.speedrun 运行时是否一致（去重软链接；不影响退出码）
+  if (installed) {
+    const home = os.homedir();
+    const seen = new Set<string>();
+    const drifted: string[] = [];
+    const deployedSkill = (() => { try { return fs.readFileSync(path.join(DATA_HOME, "SKILL.md"), "utf8"); } catch { return null; } })();
+    for (const rel of [".agents/skills/spr", ".claude/skills/spr", ".gemini/skills/spr"]) {
+      const dir = path.join(home, rel);
+      let real: string;
+      try { real = fs.realpathSync(dir); } catch { continue; }
+      if (seen.has(real)) continue;
+      seen.add(real);
+      const srcDir = path.join(real, "src");
+      const skillFile = path.join(real, "SKILL.md");
+      const srcBuild = exists(srcDir) ? computeVersion(srcDir).build : null;
+      const docSame = deployedSkill === null || (() => { try { return fs.readFileSync(skillFile, "utf8") === deployedSkill; } catch { return false; } })();
+      if ((srcBuild && srcBuild !== installed.build) || !docSame) {
+        drifted.push(`${real}（${srcBuild && srcBuild !== installed.build ? `src=${srcBuild} != ${installed.build}` : "SKILL.md 不同"}）`);
+      }
+    }
+    if (seen.size > 0) {
+      add({
+        name: "skill-sync",
+        ok: drifted.length === 0,
+        detail: drifted.length === 0 ? `${seen.size} 处已同步` : `与 ~/.speedrun 不一致：${drifted.join("；")}`,
+        fix: "从最新 skill 目录重跑 node <skill目录>/setup.js，或把最新源码同步到该 skill 目录",
+        optional: true,
+      });
+    }
   }
 
   return checks;

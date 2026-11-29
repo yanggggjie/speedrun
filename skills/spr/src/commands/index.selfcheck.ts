@@ -10,7 +10,7 @@ import { Session } from "../browser/host.ts";
 import { actionSummary, duplicateActions, resolveAction } from "../run/actions.ts";
 import { parseUrl } from "../utils/url.ts";
 import { runCommand, type Ctx } from "./index.ts";
-import { parseComputer } from "./debug.ts";
+import { diffPageBrief, parseComputer } from "./debug.ts";
 import { EndpointIndex } from "../record/endpoints.ts";
 import { Ingestor, type PageMsg } from "../record/ingest.ts";
 import { InvocationLog } from "../record/invocations.ts";
@@ -286,5 +286,35 @@ const inlineRow = invRows.find((r) => r.cmd === "run" && r.mode === "inline")!;
 assert.equal(inlineRow.name, "-e");
 assert.match(inlineRow.code, /⟨secret_.*⟩/, "-e 里的 token 值已换成别名");
 assert.match(inlineRow.code, /id: "42"/, "-e 里的普通参数保持可读");
+
+// --force 透传与同页增量 diffPageBrief
+assert.deepEqual(ok(["left_click"], { ref: "ref_1", force: true }), { action: "left_click", ref: "ref_1", force: true });
+{
+  const base = {
+    url: "https://a.com/dash",
+    title: "Dash",
+    source: "body",
+    total: 50,
+    text: "标题\n说明行\n状态：空闲",
+    controls: ['button "菜单1" [ref_1]', 'button "菜单2" [ref_2]', 'button "打开弹窗" [ref_3]', 'textbox "搜索" [ref_4]'],
+    totalControls: 4,
+  };
+  assert.match(diffPageBrief(base, { ...base })!.join("\n"), /页面无可见变化/, "同页无变化返回单行提示");
+  const openedDlg = diffPageBrief(base, {
+    ...base,
+    dialogText: "确认要删除吗？",
+    controls: [...base.controls, 'button "确认删除" [ref_5]'],
+    totalControls: 5,
+  })!.join("\n");
+  assert.match(openedDlg, /弹窗内容：\n确认要删除吗？/, "弹出弹窗时输出弹窗正文");
+  assert.match(openedDlg, /\+ button "确认删除" \[ref_5\]/, "只列新增控件");
+  assert.ok(!openedDlg.includes("菜单1"), "未变控件不再重复输出");
+  assert.equal(diffPageBrief(base, { ...base, url: "https://a.com/other" }), null, "换 URL 退回完整摘要");
+  assert.equal(
+    diffPageBrief(base, { ...base, controls: ['button "新A" [ref_10]', 'button "新B" [ref_11]', 'button "新C" [ref_12]', 'button "新D" [ref_13]'], totalControls: 4 }),
+    null,
+    "同 URL 大面积换屏退回完整摘要",
+  );
+}
 
 console.log("commands.selfcheck ok");

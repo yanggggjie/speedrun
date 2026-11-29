@@ -159,8 +159,20 @@
     const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2);
     if (!inViewport(x, y)) throw new Error(`${t.ref ?? JSON.stringify(t.loc)} 滚动后还在视口之外：可能在要单独滚动的容器里，或被隐藏了`);
     const hit = deepFromPoint(x, y);
-    const covered = hit && hit !== el && !el.contains(hit) && !hit.contains(el) ? brief(hit) : undefined;
-    return { x, y, target: T.desc(el), loc: T.locOf(el), ...(covered ? { covered } : {}), ...(scrolled ? { scrolled: true } : {}), warning: covered ? undefined : warningAt(el) };
+    // 跨 shadow DOM 祖先链与关联 <label>（<label for> 覆盖自定义 checkbox/radio）不算被遮挡
+    const isRelated = (a, b) => {
+      const up = (n) => n.parentNode || n.host || (n.getRootNode && n.getRootNode().host) || null;
+      for (let n = a; n; n = up(n)) if (n === b) return true;
+      for (let n = b; n; n = up(n)) if (n === a) return true;
+      const hitLabel = a.closest && a.closest("label");
+      if (hitLabel && (hitLabel.control === b || hitLabel.contains(b))) return true;
+      const elLabel = b.closest && b.closest("label");
+      if (elLabel && elLabel.contains(a)) return true;
+      return false;
+    };
+    const covered = hit && !isRelated(hit, el) ? brief(hit) : undefined;
+    const disabled = Boolean(el.disabled || el.getAttribute?.("aria-disabled") === "true" || el.closest?.("fieldset:disabled"));
+    return { x, y, target: T.desc(el), loc: T.locOf(el), ...(covered ? { covered } : {}), ...(disabled ? { disabled: true } : {}), ...(scrolled ? { scrolled: true } : {}), warning: covered ? undefined : warningAt(el) };
   };
 
   /** 视口大小和滚动位置。 */

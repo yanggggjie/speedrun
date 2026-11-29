@@ -33,7 +33,7 @@ const SOCKET_FILE_MAX = 5 * 1024 * 1024;
 /** 一条 WebSocket 或事件流。 */
 type SocketState = { win: string; tab: number; site: string; url: string; channel: string; file: string; sent: number; received: number; bytes: number; stored: number; dirty: boolean; lastRow: number; frame?: number };
 /** 收到的一条消息（原文，只在内存里交给 waitMessage）。 */
-export type SeenMessage = { win: string; url: string; channel: string; data: string };
+export type SeenMessage = { win: string; tab: number; url: string; channel: string; data: string };
 
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
@@ -250,7 +250,7 @@ export class Ingestor {
         s.stored += line.length;
         this.log.appendFile(s.win, s.file, line);
       }
-      if (dir === "received" && data !== undefined) for (const fn of this.messageListeners) { try { fn({ win, url: rawUrl, channel: s.channel, data }); } catch { /* 订阅者的错不影响收录 */ } }
+      if (dir === "received" && data !== undefined) for (const fn of this.messageListeners) { try { fn({ win, tab: s.tab, url: rawUrl, channel: s.channel, data }); } catch { /* 订阅者的错不影响收录 */ } }
     }
     if (ev === "close" || msg.t - s.lastRow >= SOCKET_ROW_MS) this.socketRow(s, msg.t);
     if (ev === "close") this.sockets.delete(id);
