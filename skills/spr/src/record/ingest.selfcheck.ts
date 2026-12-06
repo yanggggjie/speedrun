@@ -125,6 +125,37 @@ assert.equal(agent.find((r) => r.kind === "fill")!.error, "元素不在页面上
 assert.ok(rows(W).every((r) => r.win === W), "debug 窗口的时间线里没有 run 窗口的行");
 assert.ok(fs.existsSync(path.join(dir, "run-windows", R, "timeline.jsonl")) && fs.existsSync(path.join(dir, "debug-windows", W, "timeline.jsonl")), "每个窗口一个目录");
 
+// 5b. run 窗口默认轻量落盘：成功请求不写 requests/*.json 与响应体、跳过 doc/snap，但内存 RawStore 与 seenListeners 照常工作；失败请求（>=400）保留 requests/ 供排障；trace: true 恢复全量落盘
+{
+  const seenRun: Array<{ endpoint: string; body?: string }> = [];
+  const offSeen = ingest.onRequest((r) => { if (r.win === R) seenRun.push({ endpoint: r.endpoint, body: r.body }); });
+  ingest.handleBatch([
+    { k: "net", t: T + 302_000, tab: 9, page, via: "fetch", method: "GET", status: 200, ct: "application/json", ms: 10, id: 2, rid: "d:2", url: "https://www.example.com/api/ok", reqHeaders: { authorization: `Bearer ${SECRET}` }, body: "{\"data\":123}", size: 12 },
+    { k: "net", t: T + 302_100, tab: 9, page, via: "fetch", method: "GET", status: 500, ct: "application/json", ms: 15, id: 3, rid: "d:3", url: "https://www.example.com/api/fail", body: "{\"err\":\"boom\"}", size: 14 },
+    { k: "doc", t: T + 302_200, tab: 9, page, url: "https://www.example.com/run-doc", html: "<html>run</html>" },
+    { k: "snap", t: T + 302_300, tab: 9, page, snap: { title: "run" } },
+  ]);
+  offSeen();
+  assert.equal(seenRun.find((x) => x.endpoint === "GET /api/ok")?.body, "{\"data\":123}", "轻量 run 窗口内存 waitRequest 响应体完整");
+  assert.equal(raw.get(R, 9, "d:2")?.headers.authorization, `Bearer ${SECRET}`, "轻量 run 窗口内存 RawStore 照常可抄头");
+  const okRow = rows(R).find((r) => r.endpoint === "GET /api/ok")!;
+  assert.equal(okRow.file, undefined, "轻量 run 窗口成功请求不落 requests/*.json");
+  const failRow = rows(R).find((r) => r.endpoint === "GET /api/fail")!;
+  assert.ok(failRow.file && fs.existsSync(log.abs(R, failRow.file)), "轻量 run 窗口失败请求照常落盘 requests/*.json 供排障");
+  assert.ok(!fs.existsSync(path.join(dir, "run-windows", R, "pages")), "轻量 run 窗口不写 pages/ 快照与 doc");
+
+  const RT = "trace-20261101-120600";
+  log.openWindow(RT, "run", { trace: true });
+  const ingestTrace = new Ingestor(log, { aliasKey: "k", raw, winOf: () => RT });
+  ingestTrace.handleBatch([
+    { k: "net", t: T + 303_000, tab: 15, page, via: "fetch", method: "GET", status: 200, ct: "application/json", ms: 10, id: 1, rid: "t:1", url: "https://www.example.com/api/traced", body: "{\"t\":1}", size: 7 },
+    { k: "doc", t: T + 303_100, tab: 15, page, url: "https://www.example.com/traced", html: "<html>traced</html>" },
+  ]);
+  const tracedRow = rows(RT).find((r) => r.endpoint === "GET /api/traced")!;
+  assert.ok(tracedRow.file && fs.existsSync(log.abs(RT, tracedRow.file)), "--trace run 窗口恢复全量请求落盘");
+  assert.ok(fs.existsSync(path.join(dir, "run-windows", RT, "pages")), "--trace run 窗口恢复 pages/ 落盘");
+}
+
 // 6. 主文档渲染后的 HTML 原样存（包括内联脚本）
 ingest.handleBatch([{ k: "doc", t: T + 5000, tab: 5, page, url: "https://www.example.com/a?x=1", html: "<!doctype html>\n<html><body>独一无二的页面文字<script>window.__S={\"a\":1}</script></body></html>" }]);
 const doc = rows(W).find((r) => r.type === "doc")!;

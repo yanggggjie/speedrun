@@ -24,11 +24,11 @@ allowed-tools: Bash(~/.speedrun/bin/spr *)
      ```bash
      ~/.speedrun/bin/spr run <action> --<param> <value>
      ```
-   - **批量 / 翻页 / 多步串联 / 轮询等待 / 裁剪大结果**（免落盘，共用 1 个 `run` 窗口与同源共享暖页，不要在外面循环跑很多次 `spr run`）：
+   - **批量 / 翻页 / 多步串联 / 轮询等待 / 裁剪大结果**（免落盘，共用 1 个 `run` 窗口与同源暖页/多 tab 租约复用，不要在外面循环跑很多次 `spr run`，也不要默认串行加固定 `sleep()`）：
      ```bash
-     ~/.speedrun/bin/spr run -e 'return Promise.all(["101","102"].map(id => action("zhihu-answer", { id })))'
+     ~/.speedrun/bin/spr run -e 'return batch(["101","102","103"], id => action("zhihu-answer", { id }), { concurrency: 3, retry: 1 })'
      ```
-     `-e` 代码运行在顶层 `async` 函数中（不要写外层箭头函数），已自动注入 `action(name, params, { timeoutMs? })` 和 `sleep(ms)`，单表达式自动返回，多语句用 `return` 返回结果；需要纯函数可 `import { ... } from "spr/helpers/<file>.js"`；耗时长加 `--timeout <秒>` 并放到后台运行。
+     `-e` 代码运行在顶层 `async` 函数中（不要写外层箭头函数），已自动注入 `action(name, params, { timeoutMs? })`、`batch(items, fn, { concurrency?, retry?, retryIf?, backoffMs?, failFast? })` 和 `sleep(ms)`；`batch` 默认 `concurrency: 3`、单条错隔离返回 `{ ok, value|error, index }`，遇 429/461/超时触发共享冷却退避（纯 `request()` 类 action 可把 `concurrency` 提到 `6–8`）；单表达式自动返回，多语句用 `return` 返回结果；需要纯函数可 `import { ... } from "spr/helpers/<file>.js"`；耗时长加 `--timeout <秒>` 并放到后台运行。
 
 3. **没有现成 `action` → 直接 `spr debug` 以最少轮次完成任务**：
    - **单次任务**（读一个新页面、做一次操作）：直接打开窗口操作，拿到数据或完成动作后**当场把结果回复给用户**，不要为了形式再重跑一遍 `spr run`：
@@ -62,8 +62,8 @@ allowed-tools: Bash(~/.speedrun/bin/spr *)
 | 命令 | 作用 |
 |---|---|
 | `spr ls [关键词]` | 查已有 `action` 的名字、完整参数签名与 `@write` 标记（同 `~/.speedrun/action/INDEX.md`） |
-| `spr run <action> [--<param> <value>] [--timeout 秒]` | 运行单个 `action`（纯 HTTP 自动复用同源暖页）；`draft` 跑成功自动变 `verified` |
-| `spr run -e '<js>' [--timeout 秒]` | 在 1 个共享 `run` 窗口里免落盘组合调用 `action(name, params, { timeoutMs? })` 与 `sleep()`（不能直接调页面操作） |
+| `spr run <action> [--<param> <value>] [--timeout 秒] [--output 文件] [--json]` | 运行单个 `action`（纯 HTTP 自动复用同源暖页）；`--output` 完整 JSON 写盘只打摘要，`--json` 纯 JSON 输出；`draft` 跑成功自动变 `verified` |
+| `spr run -e '<js>' [--timeout 秒] [--output 文件] [--json] [--trace]` | 在 1 个共享 `run` 窗口里免落盘组合调用 `action()`、`batch()` 与 `sleep()`（不能直接调页面操作）；默认轻量落盘，排障加 `--trace` |
 | `spr debug <名> navigate <网址\|tab 号\|back\|forward>` | 窗口没开就打开（列出同站已有 `action`、观察与紧凑页面视图/交互 `ref_N`），开着就跳转 |
 | `spr debug <名> request [方法] <网址> [--json …]` | 带登录态试探 HTTP 接口（窗口没开自动建窗走暖页），请求与响应落盘到 `requests/` 并可被 `distiller` 沉淀 |
 | `spr debug <名> steps '<JSON数组>'` | 同窗顺序执行多步确定性操作（`navigate`/`click`/`form_input`/`type`/`key`/`scroll`/`wait`/`screenshot`/`text`，支持 `ref` 或 `find`），首步 `navigate` 可自动建窗，遇错即停 |

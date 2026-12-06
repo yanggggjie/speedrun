@@ -179,6 +179,39 @@ nextOutcome = { runWindow: "inline-20261101-120100", drafts: [] };
 const inlineRan = await run("run", "--timeout", "30", "-e", `return action("vote", { token: "SUPERSECRET123456", id: "42" })`);
 assert.equal(inlineRan.code, 0, inlineRan.stdout);
 
+// spr run --output / --json / 大结果紧凑截断预览
+{
+  const bigPayload = { total: 50, items: Array.from({ length: 50 }, (_, i) => ({ id: i, text: "x".repeat(600) })) };
+  log.openWindow("big-20261101-120200", "run", { action: "vote" });
+  nextOutcome = { runWindow: "big-20261101-120200", drafts: [], result: bigPayload };
+
+  const outFile = path.join(root, "sub", "out.json");
+  const withOut = await run("run", "vote", "--output", outFile);
+  assert.equal(withOut.code, 0, withOut.stdout);
+  assert.match(withOut.stdout, /结果已写入：.*out\.json.*对象 keys: \[total, items\(50\)\]/);
+  assert.ok(withOut.stdout.length < 600, "--output 时 stdout 保持极简，不倾倒大 JSON");
+  assert.deepEqual(JSON.parse(fs.readFileSync(outFile, "utf8")), bigPayload, "--output 写入完整 JSON");
+
+  const withJson = await run("run", "vote", "--json");
+  assert.equal(withJson.code, 0, withJson.stdout);
+  const parsedJson = JSON.parse(withJson.stdout) as { ok: boolean; name: string; result: typeof bigPayload; window: string };
+  assert.equal(parsedJson.ok, true);
+  assert.equal(parsedJson.name, "vote");
+  assert.equal(parsedJson.result.items.length, 50);
+
+  const withBoth = await run("run", "vote", "--json", "-o", outFile);
+  assert.equal(withBoth.code, 0, withBoth.stdout);
+  const parsedBoth = JSON.parse(withBoth.stdout) as { ok: boolean; outputFile: string; result?: unknown; summary: string };
+  assert.equal(parsedBoth.outputFile, outFile);
+  assert.equal(parsedBoth.result, undefined, "--json + --output 时 stdout 不重复带巨大 result");
+
+  const truncOut = await run("run", "vote");
+  assert.equal(truncOut.code, 0, truncOut.stdout);
+  assert.match(truncOut.stdout, /已省略：一共 \d+ 字，对象 keys: \[total, items\(50\)\]/);
+  assert.ok(truncOut.stdout.length < 4000, "超 20KB 截断预览收敛至 ~3KB，不再灌 20KB 废字符进上下文");
+  nextOutcome = {};
+}
+
 // spr ls 与 INDEX.md：一跳拿到 action 名和参数签名；not-defined 附相似推荐
 const lsRes = await run("ls", "vote");
 assert.equal(lsRes.code, 0, lsRes.stdout);

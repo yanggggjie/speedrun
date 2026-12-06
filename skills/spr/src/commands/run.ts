@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { EXIT } from "../protocol.ts";
 import type { Outcome } from "../run/runner.ts";
 import type { Row } from "../record/types.ts";
@@ -5,18 +7,22 @@ import { resolveAction, formatActionLine, promoteAction, actionSummary, similarA
 import { parseArgs, valueOf } from "./args.ts";
 import { indent, type Ctx, type Output } from "./context.ts";
 
-export const RUN_USAGE = "spr run <action> [--参数 值 ...] | spr run -e '<js>' [--timeout 秒]";
+export const RUN_USAGE = "spr run <action> [--参数 值 ...] [--output 文件] [--json] [--trace] | spr run -e '<js>' [--timeout 秒] [--output 文件] [--json] [--trace]";
 
 /**
  * spr run <action> [--参数 值]：直接执行一个 action（draft 也行，真跑成功就变成 verified）。
- * spr run -e '<js>' [--timeout 秒]：在同一个 run 窗口里免落盘组合调用多个 action（内置 action()、sleep()）。
- * 每次 run 新开一个 run 窗口，跑完就关，日志留在 run-windows/<名字>/。
+ * spr run -e '<js>' [--timeout 秒]：在同一个 run 窗口里免落盘组合调用多个 action（内置 action()、batch()、sleep()）。
+ * 每次 run 新开一个 run 窗口，跑完就关，日志留在 run-windows/<名字>/（默认轻量落盘，--trace 开启全量请求/快照落盘）。
  */
 export async function runCommand(argv: string[], ctx: Ctx, out: Output): Promise<void> {
-  const a = parseArgs(argv, { values: ["eval", "timeout"], switches: ["help"], short: { e: "eval", h: "help" }, params: true });
+  const a = parseArgs(argv, { values: ["eval", "timeout", "output"], switches: ["help", "trace", "json"], short: { e: "eval", h: "help", o: "output" }, params: true });
   if ("error" in a) return out.usage(`${a.error}。用法：${RUN_USAGE}`);
   if (a.switches.has("help")) { out.rec.mode = "help"; out.line(`ok ${RUN_HELP}`); return; }
   const evalCode = valueOf(a, "eval");
+  const trace = a.switches.has("trace");
+  const jsonMode = a.switches.has("json");
+  const outputRaw = valueOf(a, "output");
+  const outputFile = outputRaw ? (path.isAbsolute(outputRaw) ? outputRaw : path.resolve(out.cwd ?? process.cwd(), outputRaw)) : undefined;
   const timeoutRaw = valueOf(a, "timeout");
   let timeoutMs: number | undefined;
   if (timeoutRaw !== undefined) {
@@ -24,13 +30,14 @@ export async function runCommand(argv: string[], ctx: Ctx, out: Output): Promise
     if (!Number.isFinite(sec) || sec <= 0 || sec > 3600) return out.usage(`--timeout 要是 1 到 3600 之间的秒数，收到：${timeoutRaw}`);
     timeoutMs = sec * 1000;
   }
+  const presentOpts = { jsonMode, ...(outputFile ? { outputFile } : {}) };
   if (evalCode !== undefined) {
     out.rec.mode = "inline";
     if (a.rest.length || Object.keys(a.params).length) return out.usage(`spr run -e 不接受位置参数或 --<param>，参数直接写在 JS 代码的 action(name, params) 里。用法：${RUN_USAGE}`);
     if (!evalCode.trim()) return out.usage(`-e 的代码不能为空。用法：spr run -e 'return await action("<名字>", { ... })'`);
     await ctx.ensureExtension();
-    const outcome = await ctx.runner.runInline(evalCode, { ...(timeoutMs ? { timeoutMs } : {}), ...(out.signal ? { signal: out.signal } : {}) });
-    return presentOutcome("-e", outcome, ctx, out, { mode: "inline", code: evalCode, params: {} });
+    const outcome = await ctx.runner.runInline(evalCode, { ...(timeoutMs ? { timeoutMs } : {}), ...(out.signal ? { signal: out.signal } : {}), ...(trace ? { trace: true } : {}) });
+    return presentOutcome("-e", outcome, ctx, out, { mode: "inline", code: evalCode, params: {} }, presentOpts);
   }
   const [name, ...extra] = a.rest;
   if (!name) return out.usage(`要写 action 的名字，或用 -e '<js>'。用法：${RUN_USAGE}（action 在 ${ctx.log.dir}/<站点>/）`);
@@ -53,27 +60,46 @@ export async function runCommand(argv: string[], ctx: Ctx, out: Output): Promise
     return out.usage(msg);
   }
   await ctx.ensureExtension();
-  const outcome = await ctx.runner.runAction(name, a.params, { ...(timeoutMs ? { timeoutMs } : {}), ...(out.signal ? { signal: out.signal } : {}) });
-  return presentOutcome(name, outcome, ctx, out, { mode: "action", params: a.params });
+  const outcome = await ctx.runner.runAction(name, a.params, { ...(timeoutMs ? { timeoutMs } : {}), ...(out.signal ? { signal: out.signal } : {}), ...(trace ? { trace: true } : {}) });
+  return presentOutcome(name, outcome, ctx, out, { mode: "action", params: a.params }, presentOpts);
 }
 
 const RUN_HELP = `用法：${RUN_USAGE}
   单步：spr run <action> [--参数 值]（action 在 ~/.speedrun/action/<站点>/<名>.js，说明和参数在文件头，用 rg 找）。
-  多步 / 批量 / 裁剪：spr run -e 'return Promise.all(["1","2"].map(id => action("xxx", { id })))' [--timeout 秒]（共用 1 个 run 窗口，内置 action()、sleep()，不留临时文件）。
+  多步 / 批量 / 裁剪：spr run -e 'return batch(["1","2"], id => action("xxx", { id }), { concurrency: 3, retry: 1 })' [--timeout 秒]（共用 1 个 run 窗口，内置 action()、batch()、sleep()，不留临时文件）。
+  大结果 / 脚本对接：--output <文件>（完整 JSON 写盘，stdout 只打紧凑摘要）；--json（纯结构化 JSON 输出）；--trace（开启全量请求/快照落盘）。
   时间上限默认 115 秒，文件头 @timeout <秒> 或 -e 的 --timeout <秒> 可改。`;
 
-/** 「结果」最多列这么多字：再长上下文会被撑爆。全文存进 run 窗口目录。 */
+/** 超过这么多字不往 stdout 灌全文（防撑爆上下文），改为输出结构摘要 + 短预览 + 全文路径。 */
 const RESULT_MAX = 20_000;
+const RESULT_PREVIEW_MAX = 3_000;
 const PAGE_SENT_SHOW_MAX = 8;
 
-function outcomeLines(name: string, outcome: Outcome, saveFull?: (json: string) => string): string[] {
+function shapeSummary(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (Array.isArray(value)) return `数组 ${value.length} 条`;
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    const shown = entries.slice(0, 8).map(([k, v]) => (Array.isArray(v) ? `${k}(${v.length})` : k));
+    return `对象 keys: [${shown.join(", ")}${entries.length > 8 ? `, …+${entries.length - 8}` : ""}]`;
+  }
+  return typeof value;
+}
+
+function outcomeLines(name: string, outcome: Outcome, opts: { saveFull?: (json: string) => string; outputFile?: string } = {}): string[] {
   const lines: string[] = [];
   if (outcome.status === "success") {
     const json = JSON.stringify(outcome.result ?? null, null, 2);
-    if (json.length <= RESULT_MAX) lines.push(`ok ${name}`, `结果：\n${indent(json)}`);
-    else {
-      const file = saveFull?.(json);
-      lines.push(`ok ${name}`, `结果（截断了：一共 ${json.length} 字，只列前 ${RESULT_MAX} 字；${file ? `全文在 ${file}` : "全文没存下来"}。需要筛选或汇总时用 spr run -e 在返回前裁剪；用户确实要全部数据时，告诉用户文件位置）：\n${indent(json.slice(0, RESULT_MAX))}`);
+    if (opts.outputFile) {
+      lines.push(`ok ${name}`, `结果已写入：${opts.outputFile}（${json.length} 字，${shapeSummary(outcome.result)}）`);
+    } else if (json.length <= RESULT_MAX) {
+      lines.push(`ok ${name}`, `结果：\n${indent(json)}`);
+    } else {
+      const file = opts.saveFull?.(json);
+      lines.push(
+        `ok ${name}`,
+        `结果（已省略：一共 ${json.length} 字，${shapeSummary(outcome.result)}；仅展示前 ${RESULT_PREVIEW_MAX} 字，${file ? `全文在 ${file}` : "全文没存下来"}。批量或大结果建议加 --output <文件> 或在 -e 返回前裁剪）：\n${indent(json.slice(0, RESULT_PREVIEW_MAX))}`,
+      );
     }
   } else {
     const [head, ...more] = outcome.error.split("\n");
@@ -94,8 +120,9 @@ function outcomeLines(name: string, outcome: Outcome, saveFull?: (json: string) 
   return lines;
 }
 
-function finishRun(ctx: Ctx, name: string, outcome: Outcome): string[] {
+function finishRun(ctx: Ctx, name: string, outcome: Outcome): { lines: string[]; promoted: string[] } {
   const lines: string[] = [];
+  let promoted: string[] = [];
   const win = outcome.runWindow;
   if (win) {
     const old = ctx.log.readMeta(win);
@@ -114,7 +141,7 @@ function finishRun(ctx: Ctx, name: string, outcome: Outcome): string[] {
     lines.push(`run 窗口目录：${ctx.log.winDir(win)}（窗口已关，日志留着）`);
   }
   if (outcome.status === "success") {
-    const promoted = (outcome.drafts ?? []).filter((file) => promoteAction(file)).map((file) => actionSummary(file).name);
+    promoted = (outcome.drafts ?? []).filter((file) => promoteAction(file)).map((file) => actionSummary(file).name);
     if (promoted.length) {
       try { syncActionIndex(ctx.log.dir); } catch { /* 忽略索引写失败 */ }
       lines.push(`已变成 verified：${promoted.join("、")}`);
@@ -128,20 +155,62 @@ function finishRun(ctx: Ctx, name: string, outcome: Outcome): string[] {
       lines.push(`下一步：看完整报错或请求日志定位原因；需要看真实页面时 spr debug ${target} navigate ${at}`);
     }
   }
-  return lines;
+  return { lines, promoted };
 }
 
-function presentOutcome(name: string, outcome: Outcome, ctx: Ctx, out: Output, meta: { mode: "action" | "inline"; code?: string; params: Record<string, string> }): void {
+function presentOutcome(
+  name: string,
+  outcome: Outcome,
+  ctx: Ctx,
+  out: Output,
+  meta: { mode: "action" | "inline"; code?: string; params: Record<string, string> },
+  opts: { jsonMode: boolean; outputFile?: string },
+): void {
   record(ctx, out, outcome, meta);
   if (outcome.status !== "success") out.code = outcome.code === "usage" ? EXIT.usage : EXIT.fail;
   const win = outcome.runWindow;
-  const full = win && outcome.status === "success" ? ctx.log.abs(win, ctx.log.putFile(win, "result.json", JSON.stringify(outcome.result ?? null, null, 2))) : undefined;
+  const resultJson = outcome.status === "success" ? JSON.stringify(outcome.result ?? null, null, 2) : undefined;
+  const full = win && resultJson !== undefined ? ctx.log.abs(win, ctx.log.putFile(win, "result.json", resultJson)) : undefined;
+  let writtenOutput: string | undefined;
+  if (opts.outputFile && resultJson !== undefined) {
+    fs.mkdirSync(path.dirname(opts.outputFile), { recursive: true });
+    fs.writeFileSync(opts.outputFile, resultJson, "utf8");
+    writtenOutput = opts.outputFile;
+  }
   if (win && outcome.status === "failure") {
     ctx.log.putFile(win, "error.txt", [outcome.error, outcome.stack ? `\n--- 完整 stack ---\n${outcome.stack}` : ""].join(""));
     const evidence = requestEvidence(ctx, win, outcome);
     if (evidence) outcome.hint = outcome.hint ? `${evidence}\n${outcome.hint}` : evidence;
   }
-  const lines = [...outcomeLines(name, outcome, () => full ?? ""), ...finishRun(ctx, name, outcome)];
+  const finished = finishRun(ctx, name, outcome);
+  if (opts.jsonMode) {
+    const payload = outcome.status === "success"
+      ? {
+          ok: true,
+          name,
+          ...(writtenOutput ? { outputFile: writtenOutput, bytes: resultJson!.length, summary: shapeSummary(outcome.result) } : { result: outcome.result ?? null }),
+          ...(full ? { resultFile: full } : {}),
+          ...(win ? { window: win, windowDir: ctx.log.winDir(win) } : {}),
+          ...(outcome.perf ? { perf: outcome.perf } : {}),
+          ...(outcome.ops ? { ops: outcome.ops } : {}),
+          ...(outcome.sent?.length ? { sent: outcome.sent } : {}),
+          ...(finished.promoted.length ? { promoted: finished.promoted } : {}),
+        }
+      : {
+          ok: false,
+          name,
+          code: outcome.code ?? "internal",
+          error: outcome.error,
+          ...(outcome.failedAction ? { failedAction: outcome.failedAction } : {}),
+          ...(outcome.at ? { at: outcome.at } : {}),
+          ...(outcome.page && outcome.hasNavigated !== false ? { page: outcome.page } : {}),
+          ...(outcome.hint ? { hint: outcome.hint } : {}),
+          ...(win ? { window: win, windowDir: ctx.log.winDir(win), errorFile: ctx.log.abs(win, "error.txt") } : {}),
+        };
+    out.line(JSON.stringify(payload, null, 2));
+    return;
+  }
+  const lines = [...outcomeLines(name, outcome, { saveFull: () => full ?? "", ...(writtenOutput ? { outputFile: writtenOutput } : {}) }), ...finished.lines];
   if (win && outcome.status === "failure") lines.splice(lines.findIndex((l) => l.startsWith("run 窗口目录")), 0, `完整报错：${ctx.log.abs(win, "error.txt")}`);
   for (const line of lines) out.line(line);
 }

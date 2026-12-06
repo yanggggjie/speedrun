@@ -63,7 +63,7 @@ export function runWindowsOf(log: Pick<WindowLog, "freshName" | "openWindow" | "
   };
 }
 
-export type RunOptions = { depth?: number; chain?: string[]; signal?: AbortSignal; parentKey?: string; timeoutMs?: number };
+export type RunOptions = { depth?: number; chain?: string[]; signal?: AbortSignal; parentKey?: string; timeoutMs?: number; trace?: boolean };
 
 /** 一次 run（含嵌套调用的 action）共用的窗口级上下文：完整 stack、调用记录、draft 列表、失败现场图、取消信号。 */
 type RunContext = {
@@ -174,7 +174,7 @@ export class ActionRunner {
     const typed = coerceParams(file, params);
     if ("error" in typed) return earlyFail("param", `[${name}] ${typed.error}`);
     params = typed.params;
-    const key = parentKey ?? this.windows.open(found.name, { action: name, params });
+    const key = parentKey ?? this.windows.open(found.name, { action: name, params, ...(opts.trace ? { trace: true } : {}) });
     if (!parentKey) {
       const controller = new AbortController();
       if (opts.signal) {
@@ -206,11 +206,11 @@ export class ActionRunner {
   }
 
   /** 免落盘运行一段内联组合代码（spr run -e '<js>'）：共用一个 run 窗口，只能调 action() 和 sleep()。 */
-  async runInline(code: string, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<Outcome> {
+  async runInline(code: string, opts: { timeoutMs?: number; signal?: AbortSignal; trace?: boolean } = {}): Promise<Outcome> {
     if (/^\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/.test(code)) {
       return { status: "failure", code: "usage", error: "spr run -e 不要传外层箭头函数：直接写语句或表达式（自动运行在顶层 async 函数内，内置 action() 和 sleep()）" };
     }
-    const key = this.windows.open("inline", { action: "-e", mode: "inline" });
+    const key = this.windows.open("inline", { action: "-e", mode: "inline", ...(opts.trace ? { trace: true } : {}) });
     const controller = new AbortController();
     if (opts.signal) {
       if (opts.signal.aborted) controller.abort();

@@ -150,8 +150,10 @@ export class RunHost {
     if (!r.noise) this.noteSent(r.win, r.method, r.endpoint, "page");
     for (const w of this.waits.values()) {
       if (w.session.key !== r.win || w.session.fetchOnly || w.session.tab !== r.tab) continue;
-      if (!r.noise) w.others.push(r.endpoint); // 超时时列给 agent 看的，命中广告规则的不列
+      if (!r.noise) w.others.push(r.status === 0 && r.error ? `${r.endpoint} (${r.error})` : r.endpoint); // 超时时列给 agent 看的，命中广告规则的不列
       if (w.hit || r.method !== w.method || !(r.endpoint === `${w.method} ${w.path}` || w.pattern.test(pathOf(r.url)))) continue;
+      // 页面切换或 SPA 取消前序 XHR 产生的 status=0 中止请求：跳过并继续等真正发出的那一次
+      if (r.status === 0 && (r.error === "aborted" || r.error === "xhr-status-0")) continue;
       w.hit = r;
       w.resolve?.(r);
     }

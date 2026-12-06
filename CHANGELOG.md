@@ -2,6 +2,12 @@
 
 ## 未发布
 
+- **P0 性能与 CLI 体验升级**：
+  - `spr run -e` 新增内置有界并发与条件退避重试原语 `batch(items, fn, { concurrency?, retry?, retryIf?, backoffMs?, failFast? })`（默认 `concurrency: 3`、单条错误隔离、命中 429/461/5xx/超时触发共享冷却退避），同步更新 `SKILL.md` 并发与重试指引。
+  - 修复页面取消/切换产生的 `status=0` XHR 被误判为 `not-text` 导致 `waitRequest` 假失败的问题：`recorder.js` 按 `abort`/`error`/`timeout` 记录真实原因，`waitRequest` 跳过 `aborted` 中止请求、真实断连报明确 `network-error`。
+  - `spr run` 窗口默认采用轻量落盘（跳过 `snap`/`doc` 及正常子请求大文件，磁盘写入减少 97%+，内存 `RawStore`/`waitRequest`/`waitMessage` 与失败请求排障证据不受影响），新增 `--trace` 按需恢复全量落盘。
+  - `spr run` 新增 `--output` / `-o <文件>`（完整 JSON 写盘、stdout 只打紧凑摘要）与 `--json`（稳定结构化 JSON 输出，零正则解析），并把默认 >20KB 截断预览收敛至 ~3KB 摘要 + 顶层结构 + `result.json` 路径。
+- **`spr test` 通道、暖页池与并发隔离**：新增 `spr test` 轻量验证通道、同源共享暖页池与错误页隔离自愈；并发 `waitRequest`/`waitMessage` 按 `tabId` 严格隔离；被遮挡或禁用的元素点击改为 fail-loud；同页 `debug` 观察简报改为增量 diff；`spr doctor` 新增 `skill-sync` 一致性检查。
 - **机制收归与双 Agent 沉淀**：砍掉中间层 `compose`、`ask()`、`spr resume` 与 `link.ts`，持久化脚本收归为单层 `action`（`~/.speedrun/action/<站点>/<名>.js`，支持最多 2 层同窗嵌套）；免落盘组合统一走 `spr run -e '<js>' [--timeout 秒]`；新增后台 `distiller` subagent 提示词（`agents/distiller.md`）与中档快速模型选型指引、全链路 `invocations.jsonl` / `meta.json` 闭环及统计脚本 `tools/stats.mjs`。
 - **全局唯一黄色收纳组与 `WindowScope`（ABI 17）**：标签组降级为扩展内纯 UI 收纳盒（`parkInGroup` 单飞维护全局唯一黄色折叠 `speedrun` 组、`connect()` 握手自清场），移除 `chrome.storage.session`、手动拖进/拖出组以及会误伤后台折叠页的 `T.foreground()`；daemon 改用 `WindowScope`（含 `AbortSignal`）与 `tabId` 管理生命周期，去掉冗余 `reaper`、`robots.txt` 占位重跳与 `nested?: Session` 共享；`ActionRunner` 实现子 worker 级联中止与并发失败单次抢占截图。
 - **运行可靠性与报错体验提升**：`wrapInlineCode` 全量受控注入 SDK 导出，让 `-e` 误调未 `import` 的 `navigate` / `request` 统一命中 `inlineOnly` 守卫（退出码 `3` `usage`）；`sprCode` / `failedAction` 随异常值传递，避免 `.catch()` 吃掉的子错误污染后续 `timeout` / `cancelled`；扩展通道超时调至 `90s`（并随长 `request({ timeout })` 动态放宽），避免与 `60s` 步骤超时撞车。

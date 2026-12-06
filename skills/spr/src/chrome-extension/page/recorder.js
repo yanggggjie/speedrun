@@ -97,16 +97,24 @@
     if (t) {
       t.reqBody = bodyStr(b);
       const t0 = performance.now();
+      let failKind = null;
+      this.addEventListener("abort", () => { failKind = "aborted"; });
+      this.addEventListener("error", () => { failKind = "network-error"; });
+      this.addEventListener("timeout", () => { failKind = "timeout"; });
       this.addEventListener("loadend", () => {
         const xid = ++seq, rec = { k: "net", via: "xhr", id: xid, rid: docId + ":" + xid, ...t, finalUrl: this.responseURL, status: this.status, ct: this.getResponseHeader("content-type"), ms: Math.round(performance.now() - t0), at: Math.round(t0) };
-        try {
-          const skip = skipOf(rec.ct);
-          const rt = this.responseType;
-          if (skip) rec.bodySkip = skip;
-          else if (rt === "" || rt === "text") { rec.body = this.responseText.slice(0, BODY_MAX); rec.size = this.responseText.length; rec.truncated = this.responseText.length > BODY_MAX; }
-          else if (rt === "json") { const s = JSON.stringify(this.response) || ""; rec.body = s.slice(0, BODY_MAX); rec.size = s.length; rec.truncated = s.length > BODY_MAX; }
-          else rec.bodySkip = `responseType-${rt}`;
-        } catch (e) { rec.bodyErr = String(e); }
+        if (this.status === 0) {
+          rec.err = failKind || "xhr-status-0";
+        } else {
+          try {
+            const skip = skipOf(rec.ct);
+            const rt = this.responseType;
+            if (skip) rec.bodySkip = skip;
+            else if (rt === "" || rt === "text") { rec.body = this.responseText.slice(0, BODY_MAX); rec.size = this.responseText.length; rec.truncated = this.responseText.length > BODY_MAX; }
+            else if (rt === "json") { const s = JSON.stringify(this.response) || ""; rec.body = s.slice(0, BODY_MAX); rec.size = s.length; rec.truncated = s.length > BODY_MAX; }
+            else rec.bodySkip = `responseType-${rt}`;
+          } catch (e) { rec.bodyErr = String(e); }
+        }
         post(rec);
       });
     }

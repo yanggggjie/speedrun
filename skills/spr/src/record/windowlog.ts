@@ -18,7 +18,7 @@ import type { Row } from "./types.ts";
 export type Tier = "light" | "heavy";
 export type WinKind = "debug" | "run" | "test";
 export type WindowMeta = { id: string; kind: WinKind; createdAt: number } & Record<string, unknown>;
-export type WindowUsage = { kind: WinKind; light: number; heavy: number; createdAt: number };
+export type WindowUsage = { kind: WinKind; light: number; heavy: number; createdAt: number; trace?: boolean };
 
 const SEQ_BLOCK = 1000;
 const BODY_MEMO_MAX = 5_000;
@@ -112,9 +112,13 @@ export class WindowLog {
     const dir = path.join(this.root, KIND_DIR[kind], win);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (!this.wins.has(win)) this.scan(win, kind);
+    if (meta.trace === true) { const u = this.wins.get(win); if (u) u.trace = true; }
     const old = this.readMeta(win);
     this.writeMeta(win, { ...(old ?? { id: win, kind, createdAt: this.now() }), ...meta, id: win, kind });
   }
+
+  /** run 窗口是否开启了 --trace 全量落盘（默认关闭，仅记录时间线摘要与失败请求）。 */
+  isTrace(win: string): boolean { return this.wins.get(win)?.trace === true; }
 
   /** `<前缀>-<时间>` 形式的新窗口名：同一秒重名加 -2、-3。 */
   freshName(prefix: string, now = this.now()): string {

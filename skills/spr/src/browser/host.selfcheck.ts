@@ -151,6 +151,16 @@ await assert.rejects(wHost.op(w, "waitEnd", { id: id3, timeout: 50 }), /没等�
   emitMsg({ win: "w-concurrent", tab: 11, url: "wss://a.com/ws/feed", channel: "ws", data: "msg-11" });
   assert.equal((await wHost.op(s1, "messageEnd", { id: m1 }) as { data: string }).data, "msg-11", "waitMessage s1 只收 tab 11");
   assert.equal((await wHost.op(s2, "messageEnd", { id: m2 }) as { data: string }).data, "msg-12", "waitMessage s2 只收 tab 12");
+
+  // status=0 aborted XHR 不提前截胡 waitRequest，继续等真正完成的响应；真实 network-error 立即报明确网络错而非 not-text
+  const { id: abId } = await wHost.op(s1, "waitStart", { endpoint: "GET /api/comments" }) as { id: number };
+  emit({ seq: 10, win: "w-concurrent", tab: 11, method: "GET", url: "https://a.com/api/comments", endpoint: "GET /api/comments", status: 0, error: "aborted", bodyOmitted: "error" });
+  emit({ seq: 11, win: "w-concurrent", tab: 11, method: "GET", url: "https://a.com/api/comments", endpoint: "GET /api/comments", status: 200, body: '{"ok":true}' });
+  assert.equal((await wHost.op(s1, "waitEnd", { id: abId }) as { text: string }).text, '{"ok":true}', "aborted status=0 不误截 waitRequest");
+
+  const { id: neId } = await wHost.op(s1, "waitStart", { endpoint: "GET /api/broken" }) as { id: number };
+  emit({ seq: 12, win: "w-concurrent", tab: 11, method: "GET", url: "https://a.com/api/broken", endpoint: "GET /api/broken", status: 0, error: "network-error", bodyOmitted: "error" });
+  await assert.rejects(wHost.op(s1, "waitEnd", { id: neId }), /请求失败：network-error/, "真实 network-error 报明确错误而非 not-text");
 }
 
 // 暖页框架级懒升级：robots.txt 缺 authRead Cookie / 撞跨域 SSO 302（authRedirect）时自动驱逐坏暖页并升到真实页重试；写请求不自动重发；落登录页明确报错

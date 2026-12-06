@@ -46,9 +46,11 @@ export class Output {
   readonly signal: AbortSignal | undefined;
   /** 本次调用的会话上下文（区分 main 与 distiller）。 */
   readonly caller: CallerInfo | undefined;
+  /** 调用方当前工作目录（解析相对 --output 路径用）。 */
+  readonly cwd: string | undefined;
   /** 写进调用记录的补充字段（不进输出）。 */
   readonly rec: Record<string, unknown> = {};
-  constructor(signal?: AbortSignal, caller?: CallerInfo) { this.signal = signal; this.caller = caller; }
+  constructor(signal?: AbortSignal, caller?: CallerInfo, cwd?: string) { this.signal = signal; this.caller = caller; this.cwd = cwd; }
   private override: string | undefined;
   line(text: string): void { this.lines.push(text); }
   fail(error: string): void { this.override = formatErrorStdout(error); this.code = EXIT.fail; }

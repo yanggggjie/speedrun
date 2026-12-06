@@ -25,8 +25,8 @@ function loggedName(argv: string[]): string | undefined {
     if (rest.some((a) => a === "-h" || a === "--help")) return undefined;
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i]!;
-      if (a === "--timeout") { i++; continue; }
-      if (a.startsWith("--timeout=")) continue;
+      if (a === "--timeout" || a === "--output" || a === "-o") { i++; continue; }
+      if (a.startsWith("--timeout=") || a.startsWith("--output=") || a.startsWith("-o=")) continue;
       if (!a.startsWith("-")) return a;
     }
     return undefined;
@@ -40,7 +40,7 @@ export async function runCommand(
   ctx: Ctx,
   opts: { signal?: AbortSignal; cwd?: string; caller?: CallerInfo } = {},
 ): Promise<{ stdout: string; code: number }> {
-  const out = new Output(opts.signal, opts.caller);
+  const out = new Output(opts.signal, opts.caller, opts.cwd);
   const id = InvocationLog.newId(), ts = Date.now();
   const res = await execute(argv, ctx, out);
   if (ctx.invocations) {

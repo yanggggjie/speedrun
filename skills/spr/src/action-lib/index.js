@@ -171,6 +171,71 @@ export async function waitMessage(url, trigger, options = {}) {
 }
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const DEFAULT_RETRY_RE = /\b(?:429|461|502|503|504)\b|rate[\s-]*limit|too many requests|异常访问|频繁|限流|timeout|超过\s*\d+\s*秒|network-error|ECONNRESET|Failed to fetch/i;
+
+/**
+ * 有界并发批量执行：batch(items, async (item, index) => ..., { concurrency?, retry?, retryIf?, backoffMs?, failFast? })
+ * 默认 concurrency=3（同窗复用多 tab，避免无上限 Promise.all 瞬间爆开几十个 tab）、retry=0、failFast=false；
+ * 返回与 items 等长的 [{ ok: true, value, index } | { ok: false, error, index }]（failFast: true 时返回 value[] 并在首错抛异常）。
+ * 命中 retryIf（默认匹配 429/461/5xx/限流/超时/网络瞬断）时指数退避重试，并触发同批次共享冷却窗口，避免其它 worker 继续撞限流。
+ */
+export async function batch(items, fn, options = {}) {
+  const list = Array.from(items ?? []);
+  if (!list.length) return [];
+  const concurrency = Math.max(1, Math.min(list.length, Math.floor(Number(options.concurrency ?? 3)) || 3));
+  const retry = Math.max(0, Math.floor(Number(options.retry ?? 0)) || 0);
+  const backoffMs = Math.max(100, Number(options.backoffMs ?? 2000) || 2000);
+  const failFast = options.failFast === true;
+  const retryIf = typeof options.retryIf === "function" ? options.retryIf : (err) => DEFAULT_RETRY_RE.test(String(err?.message ?? err));
+
+  const out = new Array(list.length);
+  let cursor = 0;
+  let cooldownUntil = 0;
+  let aborted = false;
+  let firstError = null;
+
+  async function waitCooldown() {
+    const gap = cooldownUntil - Date.now();
+    if (gap > 0) await sleep(gap);
+  }
+
+  async function worker() {
+    while (!aborted) {
+      const i = cursor++;
+      if (i >= list.length) return;
+      for (let attempt = 0; attempt <= retry; attempt++) {
+        if (aborted) return;
+        await waitCooldown();
+        if (aborted) return;
+        try {
+          const value = await fn(list[i], i);
+          out[i] = { ok: true, value, index: i };
+          break;
+        } catch (err) {
+          const canRetry = attempt < retry && retryIf(err, list[i], attempt);
+          if (canRetry) {
+            const delay = Math.round(backoffMs * Math.pow(2, attempt) * (0.85 + Math.random() * 0.3));
+            cooldownUntil = Math.max(cooldownUntil, Date.now() + delay);
+            await sleep(delay);
+            continue;
+          }
+          if (failFast) {
+            aborted = true;
+            firstError ??= err;
+            return;
+          }
+          out[i] = { ok: false, error: err instanceof Error ? err.message : String(err), index: i };
+          break;
+        }
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, worker));
+  if (firstError) throw firstError;
+  return failFast ? out.map((x) => x.value) : out;
+}
+
 function modsOf(spec) {
   const mods = {};
   for (const p of String(spec).split("+").filter(Boolean)) {

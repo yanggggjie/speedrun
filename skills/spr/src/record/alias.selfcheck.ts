@@ -18,7 +18,7 @@ const SECRET = "sess_9f8e7d6c5b4a39281716";
 function ingestWith(dir: string, key: string | undefined, msgs: PageMsg[]): RequestFile[] {
   const log = new WindowLog({ root: dir });
   log.open();
-  log.openWindow("w-20261101-120000", "run");
+  log.openWindow("w-20261101-120000", "debug");
   new Ingestor(log, { aliasKey: key, winOf: () => "w-20261101-120000" }).handleBatch(msgs);
   log.close();
   return log.readRows("w-20261101-120000", { limit: 100 }).filter((r) => r.type === "request").map((r) => JSON.parse(fs.readFileSync(log.abs(r.win, r.file!), "utf8")) as RequestFile);

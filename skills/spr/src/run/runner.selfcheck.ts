@@ -184,4 +184,36 @@ assert.equal(subTo.status, "success");
 assert.equal((subTo.result as { a: string; err: string }).a, "fast");
 assert.match((subTo.result as { err: string }).err, /超过/);
 
+// batch() 自动注入 -e：有界并发复用 tab、默认单条错隔离、命中 461/429 自动重试且带共享冷却、支持 failFast
+poolTabs.length = 0;
+const batchPool = await poolRunner.runInline(`return batch(["a", "b", "c", "d", "e"], id => action("nav-ok", { id }), { concurrency: 2 })`);
+assert.equal(batchPool.status, "success");
+assert.deepEqual(
+  (batchPool.result as Array<{ ok: boolean; value: string; index: number }>).map((x) => [x.index, x.ok, x.value]),
+  [[0, true, "a"], [1, true, "b"], [2, true, "c"], [3, true, "d"], [4, true, "e"]],
+  "batch 按原始顺序返回每条结果",
+);
+assert.equal(poolTabs.length, 2, "concurrency=2 最多开 2 张 tab，后 3 条复用暖 tab");
+
+const batchRetry = await poolRunner.runInline(`
+  const tries = new Map();
+  return batch(["ok1", "flaky", "fatal"], async (k) => {
+    const n = (tries.get(k) || 0) + 1;
+    tries.set(k, n);
+    if (k === "flaky" && n === 1) throw new Error("HTTP 461 检测到异常访问");
+    if (k === "fatal") throw new Error("HTTP 400 bad param");
+    return k + "#" + n;
+  }, { concurrency: 2, retry: 1, backoffMs: 100 });
+`);
+assert.equal(batchRetry.status, "success");
+const br = batchRetry.result as Array<{ ok: boolean; value?: string; error?: string }>;
+assert.equal(br[0]!.ok && br[0]!.value, "ok1#1");
+assert.equal(br[1]!.ok && br[1]!.value, "flaky#2", "461 自动退避重试成功");
+assert.equal(br[2]!.ok, false, "非限流 400 不重试，且单条隔离不拖垮整批");
+assert.match(br[2]!.error ?? "", /400 bad param/);
+
+const batchFailFast = await poolRunner.runInline(`return batch([1, 2], async (x) => { if (x === 2) throw new Error("boom"); return x * 10; }, { concurrency: 2, failFast: true })`);
+assert.equal(batchFailFast.status, "failure", "failFast: true 遇错即抛");
+assert.match(batchFailFast.error, /boom/);
+
 console.log("runner selfcheck ok");

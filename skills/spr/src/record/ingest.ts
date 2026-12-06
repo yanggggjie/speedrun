@@ -224,6 +224,8 @@ export class Ingestor {
   }
 
   private bare(url: string): string { return parseUrl(url).bareUrl; }
+  /** 默认的 run 窗口走轻量落盘：内存 RawStore/waitRequest/waitMessage 不受影响，磁盘只留 timeline.jsonl 与失败请求；传 --trace 时恢复全量落盘。 */
+  private isLightRun(win: string): boolean { return this.log.kindOf(win) === "run" && !this.log.isTrace?.(win); }
 
   /** WebSocket、事件流：连接只记摘要行；内容脱敏后写进 sockets/<编号>-<host>.jsonl，一条连接有总量上限。原文只在内存里交给 waitMessage。 */
   private socket(msg: PageMsg): void {
@@ -245,7 +247,7 @@ export class Ingestor {
       s[dir]++;
       s.bytes += size;
       s.dirty = true;
-      if (s.stored < SOCKET_FILE_MAX) {
+      if (s.stored < SOCKET_FILE_MAX && !this.isLightRun(win)) {
         const line = `${JSON.stringify({ t: msg.t, dir, size, ...(data !== undefined ? { data: responseText(this.sanitizer, data, /^\s*[[{]/.test(data) ? "application/json" : "text/plain") } : { binary: true }) })}\n`;
         s.stored += line.length;
         this.log.appendFile(s.win, s.file, line);
@@ -342,45 +344,53 @@ export class Ingestor {
       this.raw.put(msg.tab, rid, { win, doc: docOf(rid), endpoint, method, url: rawUrl, headers: reqHeadersRaw ?? {}, body: rawReqBody ?? null, page: rawPage, t: msg.t });
     }
 
-    // 响应体：非噪声、有内容的都写；test 窗口跳过正常响应体（仅保留失败请求的小响应体供排障）；失败的请求只留小响应体（够看出错在哪）。
+    // 响应体与请求文件：debug 全量落盘；test 跳过正常响应体；默认 run 窗口只落盘失败请求（status>=400 或 err），成功请求仅记 timeline.jsonl 摘要（--trace 恢复全量）。
     const winKind = this.log.kindOf(win);
+    const lightRun = this.isLightRun(win);
     const isFailedNet = Boolean(msg.err) || (status !== undefined && status >= 400);
     let responseBodyPath: string | undefined;
     let text: string | undefined;
     let bodyOmitted: string | undefined;
-    if (rawBody === undefined) bodyOmitted = msg.err ? "error" : str(msg.bodySkip) ?? "no-body";
-    else if (winKind === "test" && !isFailedNet) bodyOmitted = "test-skip";
-    else if (!shouldStoreBody({ noise, status, body: rawBody })) bodyOmitted = noise ? "noise" : "large-error";
-    else {
-      text = responseText(this.sanitizer, rawBody, ct);
-      responseBodyPath = this.log.putBody(win, `${stem}.response.${bodyExt(ct, text)}`, text, hashText(text));
-    }
+    let rel: string | undefined;
+    let file: RequestFile | undefined;
+    if (lightRun && !isFailedNet) {
+      if (rawBody === undefined) bodyOmitted = msg.err ? "error" : str(msg.bodySkip) ?? "no-body";
+      else bodyOmitted = "run-skip";
+    } else {
+      if (rawBody === undefined) bodyOmitted = msg.err ? "error" : str(msg.bodySkip) ?? "no-body";
+      else if (winKind === "test" && !isFailedNet) bodyOmitted = "test-skip";
+      else if (!shouldStoreBody({ noise, status, body: rawBody })) bodyOmitted = noise ? "noise" : "large-error";
+      else {
+        text = responseText(this.sanitizer, rawBody, ct);
+        responseBodyPath = this.log.putBody(win, `${stem}.response.${bodyExt(ct, text)}`, text, hashText(text));
+      }
 
-    // 请求头：页面脚本把 cookie 抹成了 [redacted]，原样保留，不要再给它起别名
-    const headers: Record<string, string> = {};
-    if (reqHeadersRaw) {
-      const kept: Record<string, string> = {}, erased: string[] = [];
-      for (const [k, v] of Object.entries(reqHeadersRaw)) (v === "[redacted]" ? erased.push(k) : (kept[k] = v));
-      Object.assign(headers, this.sanitizer.headers(kept), Object.fromEntries(erased.map((k) => [k, "[redacted]"])));
+      // 请求头：页面脚本把 cookie 抹成了 [redacted]，原样保留，不要再给它起别名
+      const headers: Record<string, string> = {};
+      if (reqHeadersRaw) {
+        const kept: Record<string, string> = {}, erased: string[] = [];
+        for (const [k, v] of Object.entries(reqHeadersRaw)) (v === "[redacted]" ? erased.push(k) : (kept[k] = v));
+        Object.assign(headers, this.sanitizer.headers(kept), Object.fromEntries(erased.map((k) => [k, "[redacted]"])));
+      }
+      const body = noise ? {} : requestBodyValue(this.sanitizer, rawReqBody, reqHeadersRaw);
+      const finalUrl = str(msg.finalUrl);
+      file = {
+        seq, win, endpoint, requestType: via, tab: msg.tab, ...(rid ? { rid } : {}),
+        ...(cause ? { cause: cause.seq, causeDt } : {}), phase,
+        method, url, ...(rawPage ? { frameUrl: this.sanitizer.url(rawPage) } : {}), headers,
+        ...(body.value !== undefined ? { requestBody: body.value } : {}), ...(body.truncated ? { requestBodyTruncated: true } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(ct ? { responseHeaders: { "content-type": ct, ...(finalUrl && finalUrl !== rawUrl ? { "x-final-url": this.sanitizer.url(finalUrl).bareUrl } : {}) } } : {}),
+        ...(responseBodyPath ? { responseBodyPath } : {}), ...(num(msg.size) !== undefined || rawBody !== undefined ? { responseSize: num(msg.size) ?? rawBody?.length } : {}),
+        ...(msg.truncated ? { truncated: true } : {}), ...(bodyOmitted ? { bodyOmitted } : {}), ...(str(msg.err) ? { error: str(msg.err) } : {}),
+        startedAt: reqStart, endedAt: msg.t,
+      };
+      rel = this.log.putFile(win, `${stem}.json`, JSON.stringify(file, null, 2));
     }
-    const body = noise ? {} : requestBodyValue(this.sanitizer, rawReqBody, reqHeadersRaw);
-    const finalUrl = str(msg.finalUrl);
-    const file: RequestFile = {
-      seq, win, endpoint, requestType: via, tab: msg.tab, ...(rid ? { rid } : {}),
-      ...(cause ? { cause: cause.seq, causeDt } : {}), phase,
-      method, url, ...(rawPage ? { frameUrl: this.sanitizer.url(rawPage) } : {}), headers,
-      ...(body.value !== undefined ? { requestBody: body.value } : {}), ...(body.truncated ? { requestBodyTruncated: true } : {}),
-      ...(status !== undefined ? { status } : {}),
-      ...(ct ? { responseHeaders: { "content-type": ct, ...(finalUrl && finalUrl !== rawUrl ? { "x-final-url": this.sanitizer.url(finalUrl).bareUrl } : {}) } } : {}),
-      ...(responseBodyPath ? { responseBodyPath } : {}), ...(num(msg.size) !== undefined || rawBody !== undefined ? { responseSize: num(msg.size) ?? rawBody?.length } : {}),
-      ...(msg.truncated ? { truncated: true } : {}), ...(bodyOmitted ? { bodyOmitted } : {}), ...(str(msg.err) ? { error: str(msg.err) } : {}),
-      startedAt: reqStart, endedAt: msg.t,
-    };
-    const rel = this.log.putFile(win, `${stem}.json`, JSON.stringify(file, null, 2));
     const row: Row = {
       seq, t: msg.t, win, site, src, tab: msg.tab, ...(msg.frame ? { frame: msg.frame } : {}), type: "request", requestType: via, method, url: url.bareUrl,
       ...(page ? { page } : {}), ...(status !== undefined ? { status } : {}), ...(str(msg.err) ? { error: str(msg.err) } : {}), ...(num(msg.size) !== undefined || rawBody !== undefined ? { size: num(msg.size) ?? rawBody?.length } : {}),
-      endpoint, ...(noise ? { noise: 1 as const } : {}), ...(maybeTelemetry ? { maybeTelemetry: 1 as const } : {}), ...(cause ? { cause: cause.seq, causeDt } : {}), phase, file: rel,
+      endpoint, ...(noise ? { noise: 1 as const } : {}), ...(maybeTelemetry ? { maybeTelemetry: 1 as const } : {}), ...(cause ? { cause: cause.seq, causeDt } : {}), phase, ...(rel ? { file: rel } : {}),
     };
     this.log.append(row);
     if (this.seenListeners.size) {
@@ -388,7 +398,7 @@ export class Ingestor {
       for (const fn of this.seenListeners) { try { fn(seen); } catch { /* 订阅者的错不影响收录 */ } }
     }
     // endpoints.json只由 debug 窗口累积；run 窗口的日志只给反查用
-    if (!noise && this.log.kindOf(win) === "debug") this.index?.observe({ site, row, file, ref: this.log.ref(win, rel), ...(responseBodyPath ? { bodyRef: this.log.ref(win, responseBodyPath) } : {}), text, label: cause?.label });
+    if (!noise && winKind === "debug" && file && rel) this.index?.observe({ site, row, file, ref: this.log.ref(win, rel), ...(responseBodyPath ? { bodyRef: this.log.ref(win, responseBodyPath) } : {}), text, label: cause?.label });
   }
 
   /** 标签页还没有自己的命令（页面新开的）：窗口最近一条命令在 NEW_TAB_MS 之内，就当它是引发者，并记给这个标签页。 */
@@ -403,7 +413,7 @@ export class Ingestor {
 
   private snap(msg: PageMsg, page: string | undefined): void {
     const win = this.winOf(msg.tab);
-    if (this.log.kindOf(win) === "test") return;
+    if (this.log.kindOf(win) === "test" || this.isLightRun(win)) return;
     const text = JSON.stringify(msg.snap ?? {}, null, 1);
     const s = (msg.snap ?? {}) as { title?: string; interactiveVisible?: number; interactiveTotal?: number; why?: string };
     const site = this.siteFor(siteOfUrl(str(msg.page)), msg.tab);
@@ -415,7 +425,7 @@ export class Ingestor {
   /** 主文档渲染后的 HTML（输入框和 meta 里的秘密换成别名，sanitizer.html），内容相同的只存一份。 */
   private doc(msg: PageMsg, page: string | undefined): void {
     const win = this.winOf(msg.tab);
-    if (this.log.kindOf(win) === "test") return;
+    if (this.log.kindOf(win) === "test" || this.isLightRun(win)) return;
     const rawHtml = str(msg.html);
     if (!rawHtml) return;
     const html = this.sanitizer.html(rawHtml);
