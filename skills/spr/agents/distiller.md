@@ -30,7 +30,7 @@
 2. **必须依赖真实页面的 HTTP 请求**：
    - 需要抄取页面动态请求头（或 `meta:` 标签）且第 1 层实测跑不通时，才先 `navigate` 再 `request({ ... })`；
    - 请求带每次都变且与参数强绑定的签名（直接 `request` 被拒）时，改用 `waitRequest("<METHOD> <path>", () => navigate(...) 或 click(...))`。
-3. **页面函数**：无可用 HTTP 请求但有 `page-api/` 时，用 `evaluate` 调页面函数（见 `~/.speedrun/topics/canvas-and-page-functions.md`）。
+3. **页面函数**：无可用 HTTP 请求（如 canvas / 富文本编辑器）时，用 `spr debug <名> eval '<JS>'` 探查页面全局对象，在 action 中用 `evaluate` 调用（见 `~/.speedrun/topics/canvas-and-page-functions.md`）。
 4. **WebSocket / 事件流**：数据在 `sockets/` 里时，用 `waitMessage`。
 5. **DOM 或真实输入**：以上都拿不到时，用 `spr digest` / `timeline.jsonl` 里的持久定位 `loc`（如 `{ role, name }`）配合 `click`、`form_input`、`query`、`get_page_text`。**严禁把 `ref_12` 这类临时 ref 写进 action 文件**。
 

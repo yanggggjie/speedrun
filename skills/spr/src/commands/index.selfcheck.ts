@@ -186,18 +186,11 @@ nextOutcome = { runWindow: "inline-20261101-120100", drafts: [] };
 const inlineRan = await run("run", "--timeout", "30", "-e", `return action("vote", { token: "SUPERSECRET123456", id: "42" })`);
 assert.equal(inlineRan.code, 0, inlineRan.stdout);
 
-// spr run --output / --json / 大结果紧凑截断预览
+// spr run --json / 大结果紧凑截断预览
 {
   const bigPayload = { total: 50, items: Array.from({ length: 50 }, (_, i) => ({ id: i, text: "x".repeat(600) })) };
   log.openWindow("big-20261101-120200", "run", { action: "vote" });
   nextOutcome = { runWindow: "big-20261101-120200", drafts: [], result: bigPayload };
-
-  const outFile = path.join(root, "sub", "out.json");
-  const withOut = await run("run", "vote", "--output", outFile);
-  assert.equal(withOut.code, 0, withOut.stdout);
-  assert.match(withOut.stdout, /结果已写入：.*out\.json.*对象 keys: \[total, items\(50\)\]/);
-  assert.ok(withOut.stdout.length < 600, "--output 时 stdout 保持极简，不倾倒大 JSON");
-  assert.deepEqual(JSON.parse(fs.readFileSync(outFile, "utf8")), bigPayload, "--output 写入完整 JSON");
 
   const withJson = await run("run", "vote", "--json");
   assert.equal(withJson.code, 0, withJson.stdout);
@@ -205,12 +198,6 @@ assert.equal(inlineRan.code, 0, inlineRan.stdout);
   assert.equal(parsedJson.ok, true);
   assert.equal(parsedJson.name, "vote");
   assert.equal(parsedJson.result.items.length, 50);
-
-  const withBoth = await run("run", "vote", "--json", "-o", outFile);
-  assert.equal(withBoth.code, 0, withBoth.stdout);
-  const parsedBoth = JSON.parse(withBoth.stdout) as { ok: boolean; outputFile: string; result?: unknown; summary: string };
-  assert.equal(parsedBoth.outputFile, outFile);
-  assert.equal(parsedBoth.result, undefined, "--json + --output 时 stdout 不重复带巨大 result");
 
   const truncOut = await run("run", "vote");
   assert.equal(truncOut.code, 0, truncOut.stdout);
@@ -424,7 +411,7 @@ assert.deepEqual(ok(["left_click"], { ref: "ref_1", force: true }), { action: "l
 
   // 2) 大结果截断与 flags 写入 invocations.jsonl
   const allInv = fs.readFileSync(invFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.ok(allInv.some((r) => r.cmd === "run" && Array.isArray(r.flags) && r.flags.includes("output")), "invocations.jsonl 记录 --output flag");
+  assert.ok(allInv.some((r) => r.cmd === "run" && Array.isArray(r.flags) && r.flags.includes("json")), "invocations.jsonl 记录 --json flag");
   assert.ok(allInv.some((r) => r.cmd === "run" && r.result?.truncated === true), "invocations.jsonl 记录大结果截断标记");
 
   // 3) ls / status 派生实测耗时与高失败警示（排除 usage 笔误）

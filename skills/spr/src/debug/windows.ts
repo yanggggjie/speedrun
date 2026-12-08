@@ -27,15 +27,9 @@ export type DebugWindow = {
   lastActive: number;
   closedBy?: ClosedReason;
   closedAt?: number;
-  page?: PageSignals;
-  apiUrl?: string;
-  trace?: { until: number; paths: string[] };
   /** 是否已在中途步骤提示过未沉淀（边沿触发：首次与关窗提示，中间步骤不刷屏）。 */
   distillPrompted?: boolean;
 };
-
-/** 页面函数快照给观察的信号：页面主体是不是 canvas、页面接口的线索；fresh 是这次观察还没说过。 */
-export type PageSignals = { canvas: boolean; api: string[]; dir: string; fresh: boolean };
 
 export type DebugDeps = { log: WindowLog; host: Pick<RunHost, "op" | "end">; win: { isOpen(key: string, tabId?: number): boolean | Promise<boolean>; dispose(key: string): Promise<void> } };
 

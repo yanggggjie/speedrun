@@ -1,12 +1,9 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { EXIT } from "../protocol.ts";
 import { DISTILLER_FILE } from "../utils/constants.ts";
 import { notOpen, type DebugMode, type DebugWindow } from "../debug/windows.ts";
-import { makeDebugGuide } from "../debug/guide.ts";
 import { observe } from "../debug/observe.ts";
 import { shownRequests } from "../debug/explore.ts";
-import { clues, mergeCalls, mergeScan, scanPage, traceEnd, traceStart, type PageScan, type TraceCall } from "../debug/page-api.ts";
 import { ACTION_NAME, coveredEndpoints, listActions } from "../run/actions.ts";
 import { endpointKey, endpointOf, normalizeSite } from "../record/digest.ts";
 import { bodyExt, requestStem, responseText } from "../record/reqfile.ts";
@@ -16,13 +13,13 @@ import { idleMin, pageContent, type Ctx, type Output } from "./context.ts";
 import type { RequestSource, Session } from "../browser/host.ts";
 import type { Row } from "../record/types.ts";
 
-const TOOLS = new Set(["read_page", "find", "get_page_text", "computer", "form_input", "navigate", "request", "inspect", "trace", "eval", "steps"]);
-const LOOK_TOOLS = new Set(["read_page", "find", "get_page_text", "inspect", "trace", "eval"]);
+const TOOLS = new Set(["read_page", "find", "get_page_text", "computer", "form_input", "navigate", "request", "eval", "steps"]);
+const LOOK_TOOLS = new Set(["read_page", "find", "get_page_text", "eval"]);
 const LOOK_ONLY = new Set(["screenshot", "zoom", "wait"]);
-const DEBUG_USAGE = 'spr debug <名> navigate <网址|tab 号|back|forward>（窗口没开就打开）；spr debug <名> request [方法] <网址> [--json \'…\'] [--header \'K: V\']（带登录态试探接口并留痕）；spr debug <名> read_page | find "<查询>" | get_page_text | computer <action> … | form_input <ref_N|--find "…"> <值> | steps \'<JSON>\' | eval \'<JS>\' | inspect --path <对象> | trace <函数路径…>；spr debug <名> close；spr debug list';
+const DEBUG_USAGE = 'spr debug <名> navigate <网址|tab 号|back|forward>（窗口没开就打开）；spr debug <名> request [方法] <网址> [--json \'…\'] [--header \'K: V\']（带登录态试探接口并留痕）；spr debug <名> read_page | find "<查询>" | get_page_text | computer <action> … | form_input <ref_N|--find "…"> <值> | steps \'<JSON>\' | eval \'<JS>\'；spr debug <名> close；spr debug list';
 export const DEBUG_HELP = `${DEBUG_USAGE}
   <名> 是窗口标识（小写字母、数字和 -，如 site-task），无需预先创建文件；同站已有 action 时打开窗口会自动列出。
-  只看不动（不计次数）：read_page [--filter interactive|all] [--depth 15] [--ref ref_N] [--max-chars 50000]、find "<查询>"、get_page_text [--max 20000]、computer screenshot | zoom <x0> <y0> <x1> <y1> | wait <秒>、eval '<JS 表达式或函数>' [--max 8000]、inspect --path <对象>、trace <函数路径…> [--seconds 10] | trace --stop。
+  只看不动（不计次数）：read_page [--filter interactive|all] [--depth 15] [--ref ref_N] [--max-chars 50000]、find "<查询>"、get_page_text [--max 20000]、computer screenshot | zoom <x0> <y0> <x1> <y1> | wait <秒>、eval '<JS 表达式或函数>' [--max 8000]。
   带登录态直接试探接口（窗口没开会自动建窗走暖页；请求与响应写入窗口 requests/ 并可被 distiller 沉淀）：
     request [GET|POST|PUT|PATCH|DELETE|HEAD] <网址> [--method POST] [--json '<JSON>'] [--body '<文本>'] [--header 'K: V'] [--headers '<JSON>'] [--auth '<JSON>'] [--auth-query '<JSON>'] [--warm-url <网址>] [--max 8000] [--timeout 秒]
   会改变页面（执行完自动附带紧凑正文与交互 ref，不必再额外跑 get_page_text / read_page）：
@@ -145,7 +142,6 @@ async function openWindow(name: string, url: string, ctx: Ctx, out: Output, mode
   try {
     ({ sess, opened } = await ctx.debug.page(w));
     await ctx.host.quiet(sess);
-    if (mode === "debug") await snapshotPage(ctx, w, sess);
   } catch (error) {
     await ctx.debug.close(w, "cmd").catch(() => {});
     if (mode === "test") ctx.log.removeWindow(w.id);
@@ -171,23 +167,16 @@ async function openWindow(name: string, url: string, ctx: Ctx, out: Output, mode
   ctx.debug.save(w);
   const sameSite = site ? listActions(ctx.log.dir, site) : [];
   out.rec.siteActions = sameSite.length;
-  const guideFile = path.join(ctx.log.root, "debug-guide.md");
-  const guide = makeDebugGuide({ debugDir: path.join(ctx.log.root, "debug-windows"), actionDir: ctx.log.dir, libDir: path.join(ctx.log.root, "lib"), helpersDir: path.join(ctx.log.root, "helpers") });
-  let fresh = true;
-  try { fresh = fs.readFileSync(guideFile, "utf8") !== guide; } catch { /* 第一次 */ }
-  if (fresh) fs.writeFileSync(guideFile, guide);
   const existingLine = sameSite.length
     ? `同站已有 action（${site}）：${sameSite.slice(0, 8).map((a) => `${a.name}${a.params.length ? `(${a.params.map((p) => p.split(/[:?\s]/)[0]).join(", ")})` : ""}`).join("、")}${sameSite.length > 8 ? ` 等 ${sameSite.length} 个` : ""}（能直接复用就用 spr run，需要扩展可给已有 action 加可选参数）`
     : undefined;
   out.line([
     `ok debug 窗口已打开：${name}`,
     `窗口目录：${ctx.log.winDir(w.id)}`,
-    `debug 指引：${guideFile}${fresh ? "（第一次给出或有更新，全文在最后）" : "（写 action 前可查阅）"}`,
     ...(existingLine ? [existingLine] : []),
     ...(opened ? [`起点：${opened.url} "${opened.title}"`] : []),
     obs,
     ...brief,
-    ...(fresh ? ["", guide] : []),
   ].join("\n"));
 }
 
@@ -351,17 +340,6 @@ async function pageBriefLines(ctx: Ctx, sess: Session, winId?: string, full = fa
   return pageContent(inner);
 }
 
-async function snapshotPage(ctx: Ctx, w: DebugWindow, sess: Session): Promise<void> {
-  try {
-    const scan = await ctx.host.peek(sess, scanPage, [{}]) as PageScan | undefined;
-    if (!scan) return;
-    const dir = writeScan(ctx, w, scan, "snapshot");
-    const api = clues(scan.objects);
-    w.page = { canvas: scan.canvas, api, dir, fresh: scan.canvas || api.length > 0 };
-    w.apiUrl = scan.url.split("#")[0]!;
-  } catch { /* 页面在跳转、受限页面：下一步再说 */ }
-}
-
 const SPECS: Record<string, ArgSpec> = {
   navigate: { switches: ["close"] },
   computer: { values: ["scale", "modifiers", "repeat", "ref", "to", "find"], switches: ["close", "force"] },
@@ -369,8 +347,6 @@ const SPECS: Record<string, ArgSpec> = {
   read_page: { values: ["filter", "depth", "ref", "max-chars"] },
   find: { values: [] },
   get_page_text: { values: ["max"] },
-  inspect: { values: ["path"] },
-  trace: { values: ["seconds"], switches: ["stop"] },
   eval: { values: ["max"] },
   steps: { values: [], switches: ["close"] },
   request: {
@@ -379,29 +355,6 @@ const SPECS: Record<string, ArgSpec> = {
     short: { X: "method", H: "header" },
   },
 };
-
-const TRACE_SECONDS = 10;
-
-function writeScan(ctx: Ctx, w: DebugWindow, scan: PageScan, kind: string): string {
-  const site = normalizeSite(siteOfUrl(scan.url)) || w.site;
-  const seq = String(ctx.log.reserve()).padStart(6, "0");
-  ctx.log.putFile(w.id, `page-api/${seq}-${kind}.json`, JSON.stringify({ url: ctx.ingest.sanitizer.url(scan.url).bareUrl, canvas: scan.canvas, objects: scan.objects }, null, 1));
-  mergeScan(ctx.log.dir, site, scan);
-  return ctx.log.abs(w.id, "page-api");
-}
-
-async function collectTrace(ctx: Ctx, w: DebugWindow, sess: Session): Promise<string[]> {
-  const paths = w.trace?.paths ?? [];
-  w.trace = undefined;
-  const r = await ctx.host.peek(sess, traceEnd);
-  if (!r?.found) return [`提醒：trace 的记录丢了：页面跳转或刷新过（${paths.join("、")}）。重新 trace，操作时不要离开这个页面`];
-  const calls = r.calls.map((c: TraceCall) => ctx.ingest.sanitizer.body(c) as TraceCall);
-  if (!calls.length) return [`trace：${paths.join("、")} 没有被调用：页面可能走了别的函数，或内部直接用了原函数的引用；换上一层或相邻的函数再试`];
-  const rel = ctx.log.putFile(w.id, `calls/${String(ctx.log.reserve()).padStart(6, "0")}-trace.json`, JSON.stringify(calls, null, 1));
-  const site = normalizeSite(siteOfUrl(w.url)) || w.site;
-  const sum = mergeCalls(ctx.log.dir, site, calls);
-  return [`trace：${calls.length} 次调用${r.dropped ? `（另有 ${r.dropped} 次超过上限没记）` : ""}，详情：${ctx.log.abs(w.id, rel)}`, ...sum.slice(0, 10).map((c) => `  ${c.path} ×${c.count} 参数 (${c.args.join(", ")})`)];
-}
 
 /** 判断这个 debug 窗口是否产生了尚未沉淀为 action 的有效请求或交互操作。 */
 function hasUnprecipitatedWork(ctx: Ctx, w: DebugWindow): boolean {
@@ -431,7 +384,6 @@ async function closeChannel(name: string, mode: DebugMode, ctx: Ctx, out: Output
   if (!w) return out.line(`ok ${name} 没有开着的 ${mode} 窗口`);
   out.rec.window = w.id;
   out.rec.ops = w.ops;
-  if (w.trace && w.open) { try { await collectTrace(ctx, w, (await ctx.debug.page(w)).sess); } catch { /* 页面没了 */ } }
   if (mode === "test") {
     const fin = await finishTestWindow(ctx, w);
     return out.line(`ok 已关掉 ${name} 的 test 窗口（${fin.note}）`);
@@ -489,16 +441,6 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
     if (!(max >= 100)) return out.usage("--max 至少 100");
     if (a.rest.length) return out.usage(`多余的参数：${a.rest.join(" ")}。用法：spr debug ${name} get_page_text [--max 20000]`);
     look = { max };
-  } else if (sub === "inspect") {
-    const at = valueOf(a, "path");
-    if (!at || a.rest.length) return out.usage(`用法：spr debug ${name} inspect --path <对象路径>（如 SpreadsheetApp.behaviorApi；页面接口的快照先看窗口目录的 page-api/）`);
-    look = { path: at };
-  } else if (sub === "trace") {
-    const seconds = Number(valueOf(a, "seconds") ?? TRACE_SECONDS);
-    const stop = a.switches?.has("stop") === true;
-    if (!(seconds >= 1 && seconds <= 120)) return out.usage("--seconds 是 1 到 120");
-    if (stop ? a.rest.length : !a.rest.length) return out.usage(`用法：spr debug ${name} trace <函数路径…> [--seconds ${TRACE_SECONDS}]，或 trace --stop 提前取记录`);
-    look = { paths: a.rest, seconds, stop };
   } else if (sub === "eval") {
     const max = Number(valueOf(a, "max") ?? 8000);
     if (!(max >= 100)) return out.usage("--max 至少 100");
@@ -566,9 +508,7 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
     ({ sess } = await ctx.debug.page(w));
   }
   const id = w.id;
-  const head: string[] = [];
   w.lastActive = Date.now();
-  if (w.trace && sub !== "trace" && Date.now() >= w.trace.until) head.push(...await collectTrace(ctx, w, sess));
   const shotFile = async (kind: string, args: { region?: number[]; scale?: number } = {}): Promise<{ file: string; w: number; h: number; vw: number; vh: number }> => {
     const shot = (await ctx.host.op(sess, "screenshot", args)) as { data: string; mime: string; w: number; h: number; vw: number; vh: number };
     const rel = ctx.log.putFile(id, `screenshots/${String(ctx.log.reserve()).padStart(6, "0")}-${kind}.${shot.mime.includes("png") ? "png" : "jpg"}`, Buffer.from(shot.data, "base64"));
@@ -579,17 +519,12 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
     const shot = await shotFile(computer.action, { ...(zoom ? { region: computer.region } : {}), ...(computer.scale ? { scale: computer.scale } : {}) });
     ctx.debug.save(w);
     const how = zoom ? `区域 [${computer.region!.join(", ")}] 放大看；图上的坐标不是页面坐标，点的时候用这个区域在整页截图里的坐标` : computer.scale ? `缩小到 ${computer.scale}；坐标仍按视口 ${shot.vw}×${shot.vh} 算（图上的坐标除以 ${computer.scale}）` : "图上的像素坐标就是 computer 操作的坐标，左上角 (0,0)";
-    return out.line([`ok ${computer.action} ${shot.w}×${shot.h}`, ...head, `文件：${shot.file}（用读图片的方式看；${how}；页面变了要重新截）`].join("\n"));
-  }
-  if (sub === "inspect" || sub === "trace") {
-    const lines = sub === "inspect" ? await inspectTool(ctx, w, sess, String(look!.path)) : await traceTool(ctx, w, sess, look!);
-    ctx.debug.save(w);
-    return out.line(lines.join("\n"));
+    return out.line([`ok ${computer.action} ${shot.w}×${shot.h}`, `文件：${shot.file}（用读图片的方式看；${how}；页面变了要重新截）`].join("\n"));
   }
   if (look) {
     const lines = await lookTool(ctx, w, sess, sub, look);
     ctx.debug.save(w);
-    return out.line([lines[0]!, ...head, ...lines.slice(1)].join("\n"));
+    return out.line(lines.join("\n"));
   }
   let first = `ok ${sub}${computer ? ` ${computer.action}` : ""}`;
   const body: string[] = [];
@@ -695,7 +630,6 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
         ctx.debug.save(w);
         return out.line([
           `ok find "${findQuery}" 命中 ${hit.ambiguous.length} 个（有歧义未执行操作，请用 --ref ref_N 指定）`,
-          ...head,
           ...formatFindItems(hit.ambiguous, hit.more),
         ].join("\n"));
       }
@@ -711,7 +645,6 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
   }
   if (counted && sub !== "steps") w.ops++;
   const q = await ctx.host.quiet(sess);
-  if (mode === "debug" && counted && (sub === "navigate" || w.ops === 1 || navigated)) await snapshotPage(ctx, w, sess);
   body.push(q.settled ? `稳定：页面已安静，等了 ${(q.waitedMs / 1000).toFixed(1)}s` : `稳定：等了 ${(q.waitedMs / 1000).toFixed(1)}s 页面还在变化（晚到的请求用 computer wait 等一会儿再看）`);
   if (computer?.action === "scroll") body.push(`截图：${(await shotFile("scroll")).file}（滚动之后的样子）`);
   const brief = await pageBriefLines(ctx, sess, w.id, sub === "navigate" || navigated);
@@ -719,7 +652,7 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
     const health = collectTestHealth(ctx, w, out);
     ctx.debug.save(w);
     const closedLine = autoClose ? [(await finishTestWindow(ctx, w)).note] : [];
-    out.line([first, ...head, ...body, ...health, ...brief, ...closedLine].join("\n"));
+    out.line([first, ...body, ...health, ...brief, ...closedLine].join("\n"));
     return;
   }
   const obs = await observe(ctx, w, sess, inputs);
@@ -727,10 +660,10 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
   if (autoClose) {
     const prompt = distillPromptLine(ctx, w, out, { closing: true });
     await ctx.debug.close(w, "cmd");
-    out.line([first, ...head, ...body, obs, ...brief, `已关闭 debug 窗口（日志留着：${ctx.log.winDir(w.id)}）`, ...(prompt ? [prompt] : [])].join("\n"));
+    out.line([first, ...body, obs, ...brief, `已关闭 debug 窗口（日志留着：${ctx.log.winDir(w.id)}）`, ...(prompt ? [prompt] : [])].join("\n"));
     return;
   }
-  out.line([first, ...head, ...body, obs, ...brief].join("\n"));
+  out.line([first, ...body, obs, ...brief].join("\n"));
 }
 
 type FindItem = { ref: string; role: string; name: string; interactive?: boolean; x: number; y: number; offViewport: boolean; loc: unknown };
@@ -1048,39 +981,6 @@ async function runDebugRequest(name: string, a: Args, ctx: Ctx, out: Output, mod
 }
 
 const REF = /^ref_\d+$/;
-
-async function inspectTool(ctx: Ctx, w: DebugWindow, sess: Session, at: string): Promise<string[]> {
-  const scan = await ctx.host.peek(sess, scanPage, [{ path: at }]) as PageScan | undefined;
-  if (!scan) return ["fail 这个窗口还没有页面"];
-  if (scan.error) return [`ok inspect ${scan.error}`, "下一步：看窗口目录的 page-api/ 有哪些对象"];
-  const dir = writeScan(ctx, w, scan, "inspect");
-  const top = scan.objects[0];
-  if (!top) return [`ok inspect ${at}：是元素、数组这类不展开的值`, "下一步：看窗口目录的 page-api/ 有哪些对象"];
-  return [
-    `ok inspect ${at}：${scan.objects.length} 个对象（详情：${dir}）`,
-    `方法：${top.methods.slice(0, 40).join("、") || "（没有）"}`,
-    `子对象：${top.props.filter((p) => !p.includes(":")).slice(0, 40).join("、") || "（没有）"}`,
-    ...(top.getters.length ? [`getter（不调用，要看就 inspect --path 到它）：${top.getters.slice(0, 20).join("、")}`] : []),
-    "下一步：要参数就 trace <函数路径>，再操作一次页面",
-  ];
-}
-
-async function traceTool(ctx: Ctx, w: DebugWindow, sess: Session, a: Record<string, unknown>): Promise<string[]> {
-  if (a.stop) {
-    if (!w.trace) return ["ok 没有在录的 trace"];
-    return ["ok trace 结束", ...await collectTrace(ctx, w, sess)];
-  }
-  const paths = a.paths as string[], seconds = a.seconds as number;
-  const r = await ctx.host.peek(sess, traceStart, [paths, seconds]) as { wrapped: string[]; failed: string[] } | undefined;
-  if (!r) return ["fail 这个窗口还没有页面"];
-  if (!r.wrapped.length) return [`fail 没有包住任何函数：${r.failed.join("；")}`];
-  w.trace = { until: Date.now() + seconds * 1000, paths: r.wrapped };
-  return [
-    `ok trace 录 ${seconds} 秒：${r.wrapped.join("、")}`,
-    ...(r.failed.length ? [`没包住：${r.failed.join("；")}`] : []),
-    `下一步：现在操作一次页面；到时间后下一条命令会带上记录，或 spr debug ${w.compose} trace --stop。这期间不要跳转页面`,
-  ];
-}
 
 async function lookTool(ctx: Ctx, w: DebugWindow, sess: Session, tool: string, args: Record<string, unknown>): Promise<string[]> {
   if (tool === "read_page") {

@@ -148,11 +148,6 @@ export async function observe(d: ObserveDeps, w: DebugWindow, sess: Session | un
   // WebSocket、事件流：每条连接只给最新的累计数，内容在 sockets/ 文件里
   const sockets = new Map(rows.filter((r) => r.type === "socket" && r.file).map((r) => [r.file!, r]));
   if (sockets.size) lines.push(`通道：\n${[...sockets.values()].slice(0, 5).map((r) => `  ${r.channel === "sse" ? "事件流" : "WebSocket"} ${r.url} 发 ${r.sent ?? 0} 收 ${r.received ?? 0}，${r.file}`).join("\n")}${sockets.size > 5 ? `\n  另有 ${sockets.size - 5} 条` : ""}`);
-  // 页面函数快照的信号：只在有新信号时说一次
-  if (w.page?.fresh) {
-    w.page.fresh = false;
-    lines.push(`页面：${[w.page.canvas ? "主体是 canvas，内容不在 DOM 里" : "", w.page.api.length ? `发现页面接口 ${w.page.api.join("、")}` : ""].filter(Boolean).join("；")}（${w.page.dir}，用 rg 搜方法名）`);
-  }
   const folded = [others ? `其余 ${others} 个` : "", noise ? `命中广告规则 ${noise}` : "", telemetry ? `可能是埋点 ${telemetry}（按路径、域名规则判断，可能误判）` : "", periodic ? `轮询 ${periodic}` : "", assets ? `静态资源 ${assets}` : ""].filter(Boolean);
   if (folded.length) lines.push(`没列出：${folded.join("，")}（都在 timeline.jsonl 里）`);
   // 登录相关的事实：这一段里有同站请求被 401/403 拒，或者页面地址命中登录页规则。是不是登录失效由 agent 看页面判断
@@ -160,8 +155,7 @@ export async function observe(d: ObserveDeps, w: DebugWindow, sess: Session | un
   const atLogin = current ? isLoginUrl(current.url) : navs.some((r) => isLoginUrl(String(r.url ?? "")));
   if (denied.length || atLogin) lines.push(`被拒或登录页：${[...denied.map((r) => `#${r.seq} ${r.endpoint ?? r.url} ${r.status}`), ...(atLogin ? ["页面地址命中登录页规则（login、sso、passport 这类）"] : [])].join("、")}。401/403 也可能是限流、没权限：先 computer screenshot 或 read_page 看页面；如果是登录失效：${LOGIN_HINT}`);
   if (!picked.length && !repeated) {
-    const api = w.page?.canvas || w.page?.api.length;
-    lines.push(api ? `下一步：没有新请求，改动可能走页面函数或 WebSocket：先用 rg 搜 ${w.page!.dir} 的方法名，要参数用 trace；都没有再用页面操作` : "下一步：页面可能还在加载，computer wait 2 等一会儿再看；或者数据在页面里，用 DOM 取（get_page_text、read_page）");
+    lines.push("下一步：页面可能还在加载，computer wait 2 等一会儿再看；或者数据在页面里，用 eval / get_page_text / read_page 取");
   }
   w.cursor = Math.max(w.cursor, to);
   return lines.join("\n");

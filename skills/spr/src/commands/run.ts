@@ -8,7 +8,7 @@ import { parseArgs, valueOf } from "./args.ts";
 import { indent, type Ctx, type Output } from "./context.ts";
 import { lintActionFile } from "./digest.ts";
 
-export const RUN_USAGE = "spr run <action> [--参数 值 ...] [--output 文件] [--json] [--trace] | spr run -e '<js>' [--timeout 秒] [--output 文件] [--json] [--trace]";
+export const RUN_USAGE = "spr run <action> [--参数 值 ...] [--json] [--trace] | spr run -e '<js>' [--timeout 秒] [--json] [--trace]";
 
 /**
  * spr run <action> [--参数 值]：直接执行一个 action（draft 也行，真跑成功就变成 verified）。
@@ -17,15 +17,13 @@ export const RUN_USAGE = "spr run <action> [--参数 值 ...] [--output 文件] 
  * 每次 run 新开一个 run 窗口，跑完就关，日志留在 run-windows/<名字>/（默认轻量落盘，--trace 开启全量请求/快照落盘）。
  */
 export async function runCommand(argv: string[], ctx: Ctx, out: Output): Promise<void> {
-  const a = parseArgs(argv, { values: ["eval", "timeout", "output", "file"], switches: ["help", "trace", "json"], short: { e: "eval", h: "help", o: "output" }, params: true });
+  const a = parseArgs(argv, { values: ["eval", "timeout", "file"], switches: ["help", "trace", "json"], short: { e: "eval", h: "help" }, params: true });
   if ("error" in a) return out.usage(`${a.error}。用法：${RUN_USAGE}`);
   if (a.switches.has("help")) { out.rec.mode = "help"; out.line(`ok ${RUN_HELP}`); return; }
   const evalCode = valueOf(a, "eval");
   const stagingRaw = valueOf(a, "file");
   const trace = a.switches.has("trace");
   const jsonMode = a.switches.has("json");
-  const outputRaw = valueOf(a, "output");
-  const outputFile = outputRaw ? (path.isAbsolute(outputRaw) ? outputRaw : path.resolve(out.cwd ?? process.cwd(), outputRaw)) : undefined;
   const timeoutRaw = valueOf(a, "timeout");
   let timeoutMs: number | undefined;
   if (timeoutRaw !== undefined) {
@@ -33,7 +31,7 @@ export async function runCommand(argv: string[], ctx: Ctx, out: Output): Promise
     if (!Number.isFinite(sec) || sec <= 0 || sec > 3600) return out.usage(`--timeout 要是 1 到 3600 之间的秒数，收到：${timeoutRaw}`);
     timeoutMs = sec * 1000;
   }
-  const presentOpts = { jsonMode, trace, ...(outputFile ? { outputFile } : {}) };
+  const presentOpts = { jsonMode, trace };
   if (evalCode !== undefined && stagingRaw !== undefined) {
     return out.usage(`-e 与 --file 不能同时使用。用法：${RUN_USAGE}`);
   }
@@ -95,7 +93,7 @@ export async function runCommand(argv: string[], ctx: Ctx, out: Output): Promise
 const RUN_HELP = `用法：${RUN_USAGE}
   单步：spr run <action> [--参数 值]（action 在 ~/.speedrun/action/<站点>/<名>.js，说明和参数在文件头，用 rg 找）。
   多步 / 批量 / 裁剪：spr run -e 'return batch(["1","2"], id => action("xxx", { id }), { concurrency: 3, retry: 1 })' [--timeout 秒]（共用 1 个 run 窗口，内置 action()、batch()、sleep()，不留临时文件）。
-  大结果 / 脚本对接：--output <文件>（完整 JSON 写盘，stdout 只打紧凑摘要）；--json（纯结构化 JSON 输出）；--trace（开启全量请求/快照落盘）。
+  大结果 / 脚本对接：超 20KB 自动截断预览并将完整 JSON 落盘至 result.json；--json（纯结构化 JSON 输出）；--trace（开启全量请求/快照落盘）。
   时间上限默认 115 秒，文件头 @timeout <秒> 或 -e 的 --timeout <秒> 可改。`;
 
 /** 超过这么多字不往 stdout 灌全文（防撑爆上下文），改为输出结构摘要 + 短预览 + 全文路径。 */
@@ -114,19 +112,17 @@ function shapeSummary(value: unknown): string {
   return typeof value;
 }
 
-function outcomeLines(name: string, outcome: Outcome, opts: { saveFull?: (json: string) => string; outputFile?: string } = {}): string[] {
+function outcomeLines(name: string, outcome: Outcome, opts: { saveFull?: (json: string) => string } = {}): string[] {
   const lines: string[] = [];
   if (outcome.status === "success") {
     const json = JSON.stringify(outcome.result ?? null, null, 2);
-    if (opts.outputFile) {
-      lines.push(`ok ${name}`, `结果已写入：${opts.outputFile}（${json.length} 字，${shapeSummary(outcome.result)}）`);
-    } else if (json.length <= RESULT_MAX) {
+    if (json.length <= RESULT_MAX) {
       lines.push(`ok ${name}`, `结果：\n${indent(json)}`);
     } else {
       const file = opts.saveFull?.(json);
       lines.push(
         `ok ${name}`,
-        `结果（已省略：一共 ${json.length} 字，${shapeSummary(outcome.result)}；仅展示前 ${RESULT_PREVIEW_MAX} 字，${file ? `全文在 ${file}` : "全文没存下来"}。批量或大结果建议加 --output <文件> 或在 -e 返回前裁剪）：\n${indent(json.slice(0, RESULT_PREVIEW_MAX))}`,
+        `结果（已省略：一共 ${json.length} 字，${shapeSummary(outcome.result)}；仅展示前 ${RESULT_PREVIEW_MAX} 字，${file ? `全文在 ${file}` : "全文没存下来"}。批量或大结果建议在 -e 返回前裁剪）：\n${indent(json.slice(0, RESULT_PREVIEW_MAX))}`,
       );
     }
   } else {
@@ -192,19 +188,13 @@ function presentOutcome(
   ctx: Ctx,
   out: Output,
   meta: { mode: "action" | "inline" | "staging"; code?: string; params: Record<string, string>; actionFile?: string; actionSite?: string },
-  opts: { jsonMode: boolean; trace?: boolean; outputFile?: string },
+  opts: { jsonMode: boolean; trace?: boolean },
 ): void {
   record(ctx, out, outcome, meta, opts);
   if (outcome.status !== "success") out.code = outcome.code === "usage" || outcome.code === "param" ? EXIT.usage : EXIT.fail;
   const win = outcome.runWindow;
   const resultJson = outcome.status === "success" ? JSON.stringify(outcome.result ?? null, null, 2) : undefined;
   const full = win && resultJson !== undefined ? ctx.log.abs(win, ctx.log.putFile(win, "result.json", resultJson)) : undefined;
-  let writtenOutput: string | undefined;
-  if (opts.outputFile && resultJson !== undefined) {
-    fs.mkdirSync(path.dirname(opts.outputFile), { recursive: true });
-    fs.writeFileSync(opts.outputFile, resultJson, "utf8");
-    writtenOutput = opts.outputFile;
-  }
   if (win && outcome.status === "failure") {
     ctx.log.putFile(win, "error.txt", [outcome.error, outcome.stack ? `\n--- 完整 stack ---\n${outcome.stack}` : ""].join(""));
     const evidence = requestEvidence(ctx, win, outcome);
@@ -220,7 +210,7 @@ function presentOutcome(
       ? {
           ok: true,
           name,
-          ...(writtenOutput ? { outputFile: writtenOutput, bytes: resultJson!.length, summary: shapeSummary(outcome.result) } : { result: outcome.result ?? null }),
+          result: outcome.result ?? null,
           ...(full ? { resultFile: full } : {}),
           ...(win ? { window: win, windowDir: ctx.log.winDir(win) } : {}),
           ...(outcome.perf ? { perf: outcome.perf } : {}),
@@ -242,7 +232,7 @@ function presentOutcome(
     out.line(JSON.stringify(payload, null, 2));
     return;
   }
-  const lines = [...outcomeLines(name, outcome, { saveFull: () => full ?? "", ...(writtenOutput ? { outputFile: writtenOutput } : {}) }), ...finished.lines];
+  const lines = [...outcomeLines(name, outcome, { saveFull: () => full ?? "" }), ...finished.lines];
   if (win && outcome.status === "failure") lines.splice(lines.findIndex((l) => l.startsWith("run 窗口目录")), 0, `完整报错：${ctx.log.abs(win, "error.txt")}`);
   for (const line of lines) out.line(line);
 }
@@ -274,11 +264,11 @@ function record(
   out: Output,
   outcome: Outcome,
   meta: { mode: "action" | "inline" | "staging"; code?: string; params: Record<string, string> },
-  opts: { jsonMode?: boolean; trace?: boolean; outputFile?: string } = {},
+  opts: { jsonMode?: boolean; trace?: boolean } = {},
 ): void {
   const r = out.rec;
   r.mode = meta.mode;
-  const flags = [opts.outputFile ? "output" : "", opts.jsonMode ? "json" : "", opts.trace ? "trace" : ""].filter(Boolean);
+  const flags = [opts.jsonMode ? "json" : "", opts.trace ? "trace" : ""].filter(Boolean);
   if (flags.length) r.flags = flags;
   if (meta.mode === "inline" && meta.code !== undefined) {
     const safeCode = sanitizeCode(ctx, meta.code);
@@ -290,7 +280,7 @@ function record(
   if (outcome.status === "success") {
     const json = JSON.stringify(outcome.result ?? null);
     const prettyLen = JSON.stringify(outcome.result ?? null, null, 2).length;
-    const truncated = prettyLen > RESULT_MAX && !opts.outputFile && !opts.jsonMode;
+    const truncated = prettyLen > RESULT_MAX && !opts.jsonMode;
     const v = outcome.result;
     r.result = {
       bytes: json.length,

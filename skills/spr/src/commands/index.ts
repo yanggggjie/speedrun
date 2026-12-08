@@ -26,8 +26,8 @@ function loggedName(argv: string[]): string | undefined {
     if (rest.some((a) => a === "-h" || a === "--help")) return undefined;
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i]!;
-      if (a === "--timeout" || a === "--output" || a === "-o" || a === "--file") { i++; continue; }
-      if (a.startsWith("--timeout=") || a.startsWith("--output=") || a.startsWith("-o=") || a.startsWith("--file=")) continue;
+      if (a === "--timeout" || a === "--file") { i++; continue; }
+      if (a.startsWith("--timeout=") || a.startsWith("--file=")) continue;
       if (!a.startsWith("-")) return a;
     }
     return undefined;
@@ -90,7 +90,7 @@ const HELP = `speedrun 的命令（输出第一行是 ok / fail）
     ${RUN_USAGE}
   探索与沉淀（三方站点工作流）：
     spr debug <名> navigate <网址|tab 号|back|forward> | request [方法] <网址> [--json …]
-    spr debug <名> read_page | find "<查询>" | get_page_text | computer <action> … | form_input <ref|--find> <值> | steps '<JSON>' | inspect … | trace …
+    spr debug <名> read_page | find "<查询>" | get_page_text | computer <action> … | form_input <ref|--find> <值> | steps '<JSON>' | eval '<JS>'
     spr debug <名> close；spr debug list
   测试与验收（免沉淀、汇报 JS 报错与失败请求、关窗自动清盘）：
     spr test <名> navigate <网址|tab 号> [--close] | steps '<JSON>' [--close] | computer … | form_input … | request …

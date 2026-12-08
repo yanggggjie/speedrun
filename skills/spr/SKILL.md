@@ -47,7 +47,7 @@ allowed-tools: Bash(~/.speedrun/bin/spr *)
      ```bash
      ~/.speedrun/bin/spr debug <窗口名> request <网址> [--method POST] [--json '<JSON>']
      ```
-   - **本次就是翻很多页 / 处理很多条的批量任务**：在窗口里只做第 1 条看清请求，当场写成 `~/.speedrun/action/<站点>/<名字>.js`（写法见 `~/.speedrun/debug-guide.md`），再用 `spr run -e` 一次跑完——比手动点几十次快得多。
+   - **本次就是翻很多页 / 处理很多条的批量任务**：在窗口里只做第 1 条看清请求，当场写成 `~/.speedrun/action/<站点>/<名字>.js`（模板见 `~/.speedrun/agents/distiller.md`），再用 `spr run -e` 一次跑完——比手动点几十次快得多。
    - **异步沉淀 `action`（重要）**：当 `spr debug` 输出末尾出现 `未沉淀窗口：<窗口目录>` 提示时，在回复用户的同一轮启动一个**后台 subagent**（当前宿主不支持后台 subagent 则用普通 subagent；完全没有 subagent 工具的环境才自己内联做），**默认继承当前强模型不降级**（后台异步不阻塞用户，沉淀涉及分析抓包/鉴权、五层最优路径选型与写码验真，降级为快速/轻模型容易理解偏差走弯路），把 `<窗口目录>` 和本次任务一句话目标传给它，让它读取 `~/.speedrun/agents/distiller.md` 将窗口日志提炼为可复用的 `action`。
 
 4. **测试 / 验收自己开发或部署的网页 → 用 `spr test`（免沉淀、自带 JS 报错与失败请求检测）**：
@@ -71,7 +71,7 @@ allowed-tools: Bash(~/.speedrun/bin/spr *)
 | `spr debug <名> computer <动作> …` | `left_click` / `right_click` / `double_click` / `hover` / `left_click_drag` / `scroll` / `scroll_to` / `type` / `key` / `wait` / `screenshot` / `zoom`（支持 `--ref ref_N`、`--find "<查询>"` 或坐标） |
 | `spr debug <名> form_input <ref_N\|--find "<查询>"> <值>` | 填文本框、选下拉框、勾选复选框（填完自动核对并附带新视图） |
 | `spr debug <名> find "<查询>"` / `read_page` / `get_page_text` | 需要完整正文或深层结构时按需查看 |
-| `spr debug <名> eval '<JS>'` / `inspect --path <对象>` / `trace <函数路径…>` | 在当前页面求值、查看和追踪页面自身的 JS 对象与函数调用 |
+| `spr debug <名> eval '<JS>'` | 在当前页面执行 JS 表达式或函数，直接探查页面状态与内部对象 |
 | `spr debug <名> close` / `spr debug list` | 关掉指定窗口（日志保留） / 列出当前开着的窗口 |
 | `spr tabs` / `status` / `digest` / `doctor` / `daemon restart` | 用户标签页 / 状态与高税 Top 5 / 窗口与脚本优化摘要（含 `--inbox`） / 检查安装 / 重启 daemon |
 

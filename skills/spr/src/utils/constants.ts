@@ -23,7 +23,7 @@ export const DAEMON_IDLE_EXIT_MS = 10 * 60_000;
 /** daemon 等扩展回包的上限（需大于 STEP_TIMEOUT_MS，避免业务请求超时先触发扩展通道超时）。 */
 export const EXTENSION_COMMAND_TIMEOUT_MS = 90_000;
 
-/** 站点目录：<站点>/ 放 endpoints.json、page-api.json 和 action 文件；日志按窗口放在 debug-windows/、run-windows/，见 record/windowlog.ts。 */
+/** 站点目录：<站点>/ 放 endpoints.json 和 action 文件；日志按窗口放在 debug-windows/、run-windows/，见 record/windowlog.ts。 */
 export const ACTION_DIR = path.join(DATA_HOME, "action");
 /** 后台优化/自愈的影子候选目录（同卷原子替换用，与 action/ 隔离以免污染索引或正在运行的脚本）。 */
 export const STAGING_DIR = path.join(DATA_HOME, "staging");
