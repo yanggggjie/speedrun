@@ -14,6 +14,7 @@ export function parseArgs(args: string[], spec: ArgSpec): Args | { error: string
   const rest: string[] = [];
   for (let i = 0; i < args.length; i++) {
     let arg = args[i]!;
+    if (arg === "--") continue;
     if (!arg.startsWith("--")) {
       if (arg.startsWith("-") && arg.length >= 2 && spec.short) {
         const eqs = arg.indexOf("=");

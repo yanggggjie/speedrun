@@ -65,6 +65,8 @@ const tabs = [
   { tabId: 20, windowId: 1, groupId: 5, speedrun: true, active: false, url: page, title: "示例", status: "complete" },
 ];
 let inputs = 0;
+let lastInputPayload: Record<string, unknown> | undefined;
+let findHandler: ((a: Record<string, unknown>) => { more: number; items: unknown[] }) | undefined;
 const host = {
   op: async (s: Session, name: string, a: Record<string, unknown>) => {
     WINS[20] = s.key;
@@ -74,16 +76,21 @@ const host = {
       ingest.handleBatch([net(Date.now(), { id: 1, rid: "p:1", url: "https://www.x.com/api/feed", body: "{\"items\":[]}", size: 12, at: 10 })]);
       return { url: page, title: "示例" };
     }
+    if (name === "find" && findHandler) return findHandler(a);
     if (name === "screenshot") {
       return { data: Buffer.from("fakejpg").toString("base64"), mime: "image/jpeg", w: 800, h: 600, vw: 800, vh: 600 };
     }
     if (name === "get_page_text") {
       return { url: page, title: "示例", source: "body", total: 10, text: "示例正文内容测试文本" };
     }
+    if (name === "eval") {
+      return { echoedSrc: a.src };
+    }
     if (name === "request") {
       return { status: 200, ct: "application/json", size: 15, ms: 12, text: '{"items":[1,2]}', finalUrl: String(a.url), source: { from: [], copied: [], skipped: [], auth: [], authQuery: [] } };
     }
     if (name === "input") {
+      lastInputPayload = a;
       const ref = ingest.beginCmd(20, Date.now(), String(a.action), "x", undefined, "x.com");
       const n = 100 + inputs++;
       ingest.handleBatch([net(Date.now() + 20, { id: n, rid: `p:${n}`, method: "POST", url: "https://www.x.com/api/answers/12345678/voters", reqHeaders: { "x-xsrftoken": "XSRF-REAL-0123456789", "x-zse-96": "2.0_SIGN" }, reqBody: "{\"type\":\"up\"}", body: "{\"ok\":1}", size: 8 })]);
@@ -131,7 +138,7 @@ assert.match(opened.stdout, /^ok debug 窗口已打开：flow/);
 assert.match(opened.stdout, /同站已有 action（x\.com）：x-existing\(q\)/, "自动提示同站已有 action 防漏复用");
 const id = debug.of("flow")!.id;
 assert.match(id, /^flow-\d{8}-\d{6}$/);
-assert.match(opened.stdout, /未沉淀窗口：.*distiller\.md/, "有未覆盖请求时给出沉淀提示");
+assert.match(opened.stdout, /未沉淀窗口：.*继承当前强模型.*distiller\.md/, "有未覆盖请求时给出沉淀提示且要求继承强模型不降级");
 const first = seqsIn(opened.stdout);
 assert.equal(first.length, 1);
 
@@ -348,6 +355,149 @@ assert.deepEqual(ok(["left_click"], { ref: "ref_1", force: true }), { action: "l
     null,
     "同 URL 大面积换屏退回完整摘要",
   );
+}
+
+// 机制 2：steps + --find 可交互优先消歧、nth/role/exact/css/force 透传与原窗续跑提示
+{
+  findHandler = (a) => {
+    const q = String(a.query ?? "");
+    if (q === "回到最新") {
+      return {
+        more: 0,
+        items: [
+          { ref: "ref_10", role: "button", name: "回到最新", interactive: true, x: 100, y: 20, offViewport: false, loc: { role: "button", name: "回到最新" } },
+          { ref: "ref_11", role: "span", name: "回到最新", interactive: false, x: 100, y: 60, offViewport: false, loc: { css: "span.tip" } },
+        ],
+      };
+    }
+    return {
+      more: 0,
+      items: [
+        { ref: "ref_20", role: "button", name: "第 5 次试跑", interactive: true, x: 100, y: 100, offViewport: false, loc: { role: "button", name: "第 5 次试跑", nth: 0 } },
+        { ref: "ref_21", role: "button", name: "第 5 次试跑（最新）", interactive: true, x: 100, y: 140, offViewport: false, loc: { role: "button", name: "第 5 次试跑（最新）" } },
+      ],
+    };
+  };
+  // 1) 同名按钮 + 普通文本：preferInteractive 自动消歧命中 button，不误判歧义
+  const autoDisambig = await run("test", "loc-check", "steps", JSON.stringify([
+    { op: "navigate", url: page },
+    { op: "click", find: "回到最新", force: true },
+  ]));
+  assert.equal(autoDisambig.code, 0, autoDisambig.stdout);
+  assert.equal(lastInputPayload?.ref, "ref_10", "优先命中唯一可交互按钮");
+  assert.equal(lastInputPayload?.force, true, "steps 正确透传 force: true");
+
+  // 2) 多个可交互按钮仍判歧义，带 [0]/[1] 下标 + 原窗续跑提示，随后用 nth=1 原地续跑成功
+  const amb = await run("test", "loc-check", "steps", JSON.stringify([
+    { op: "click", find: "第 5 次" },
+  ]));
+  assert.equal(amb.code, 1, "多个可交互候选仍保持 fail-loud");
+  assert.match(amb.stdout, /\[0\] ref_20 button/, "歧义列表带 nth 下标");
+  assert.match(amb.stdout, /窗口「loc-check」仍开着.*续跑/, "未 --close 时提示原地续跑");
+
+  const resumed = await run("test", "loc-check", "steps", JSON.stringify([
+    { op: "click", find: "第 5 次", nth: 1 },
+    { op: "click", css: "button.save", nth: 0 },
+  ]), "--close");
+  assert.equal(resumed.code, 0, resumed.stdout);
+  assert.deepEqual(lastInputPayload?.loc, { css: "button.save", nth: 0 }, "css + nth 透传为 loc");
+  findHandler = undefined;
+}
+
+// 机制 4：runner 返回 code="param" 时 CLI 退出码必须为 3 (EXIT.usage)
+{
+  nextOutcome = { status: "failure", code: "param", error: "[vote] 没有这些参数：--query；可用：--id" };
+  const paramBad = await run("run", "vote", "--query", "x");
+  assert.equal(paramBad.code, 3, "param 错误退出码应为 3 (EXIT.usage)");
+  nextOutcome = {};
+}
+
+// 机制 3：debug 未沉淀提示边沿触发（首次 + 关窗，中间不重复）+ invocations 记 truncated/flags + ls/status 展示实测画像
+{
+  // 1) 中间步骤不重复刷未沉淀提示，关窗时再提示
+  const eOpen = await run("debug", "edge-win", "navigate", page);
+  assert.match(eOpen.stdout, /未沉淀窗口：/, "首次产生未沉淀工作时提示");
+  const eMid = await run("debug", "edge-win", "computer", "left_click", "10", "10");
+  assert.ok(!eMid.stdout.includes("未沉淀窗口："), "中间步骤不再重复刷未沉淀提示");
+  const eClose = await run("debug", "edge-win", "close");
+  assert.match(eClose.stdout, /未沉淀窗口：/, "关窗时再次提示沉淀");
+
+  // 2) 大结果截断与 flags 写入 invocations.jsonl
+  const allInv = fs.readFileSync(invFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(allInv.some((r) => r.cmd === "run" && Array.isArray(r.flags) && r.flags.includes("output")), "invocations.jsonl 记录 --output flag");
+  assert.ok(allInv.some((r) => r.cmd === "run" && r.result?.truncated === true), "invocations.jsonl 记录大结果截断标记");
+
+  // 3) ls / status 派生实测耗时与高失败警示（排除 usage 笔误）
+  const now = Date.now();
+  invocations.write({ id: "iv-s1", ts: now, ms: 4200, cmd: "run", name: "x-existing", mode: "action", exit: 0, status: "ok" });
+  invocations.write({ id: "iv-s2", ts: now, ms: 4500, cmd: "run", name: "x-existing", mode: "action", exit: 1, status: "fail" });
+  invocations.write({ id: "iv-s3", ts: now, ms: 4800, cmd: "run", name: "x-existing", mode: "action", exit: 1, status: "fail" });
+  invocations.write({ id: "iv-s4", ts: now, ms: 1, cmd: "run", name: "x-existing", mode: "action", exit: 3, status: "usage" });
+  const lsOut = await run("ls", "x-existing");
+  assert.match(lsOut.stdout, /~4\.5s ⚠fail 67%/, "spr ls 展示实测 p50 与高失败警示（排除 exit 3 usage）");
+  const stOut = await run("status");
+  assert.match(stOut.stdout, /近期高耗时\/高失败 action.*x-existing/, "spr status 列出高耗时/高失败候选");
+
+  // 4) spr digest（窗口 / --action / --inbox）+ spr run --file 影子目录隔离 + distiller 静态体检门禁
+  const winId = eOpen.stdout.match(/debug-windows\/([a-z0-9-]+)/)?.[1] ?? "";
+  const digWin = await run("digest", winId);
+  assert.equal(digWin.code, 0, digWin.stdout);
+  assert.match(digWin.stdout, /ok digest 窗口/, "spr digest 输出窗口结构化摘要");
+  assert.match(digWin.stdout, /同站已有 action/, "spr digest 附带同站 action 签名");
+
+  const digAct = await run("digest", "--action", "x-existing");
+  assert.equal(digAct.code, 0, digAct.stdout);
+  assert.match(digAct.stdout, /影子候选路径：.*staging/, "spr digest --action 给出影子路径与历史画像");
+
+  const digInbox = await run("digest", "--inbox");
+  assert.equal(digInbox.code, 0, digInbox.stdout);
+  assert.match(digInbox.stdout, /ok digest --inbox/, "spr digest --inbox 派生待办收件箱");
+  assert.match(digInbox.stdout, new RegExp(winId), "未处理窗口出现在 inbox");
+  const dismissed = await run("digest", "--dismiss", winId);
+  assert.equal(dismissed.code, 0, dismissed.stdout);
+  const inboxAfterDismiss = await run("digest", "--inbox");
+  assert.ok(!inboxAfterDismiss.stdout.includes(winId), "dismiss 后不再出现在 inbox");
+
+  // --file 越界路径必须被拒绝（exit 3）
+  const badFile = await run("run", "--file", path.join(root, "action", "x.com", "x-existing.js"));
+  assert.equal(badFile.code, 3, "--file 拒绝 staging 目录外的路径");
+  const stgFile = path.join(root, "staging", "x.com", "x-existing.js");
+  fs.mkdirSync(path.dirname(stgFile), { recursive: true });
+  fs.writeFileSync(stgFile, `/**\n * @status draft\n */\nexport default async () => ({ ok: true });\n`);
+  const okStg = await run("run", "--file", stgFile);
+  assert.equal(okStg.code, 0, okStg.stdout);
+
+  // distiller 自测验收命中 navigate 无 @note 时输出静态体检提醒
+  const navNoNoteFile = path.join(root, "action", "x.com", "x-nav-nonote.js");
+  fs.writeFileSync(navNoNoteFile, `/**\n * @status draft\n */\nimport { navigate } from "spr";\nexport default async () => { await navigate("https://x.com"); return { ok: true }; };\n`);
+  const lintRes = await runCommand(["run", "x-nav-nonote"], ctx, { caller: { role: "distiller", fromWindow: winId } });
+  assert.equal(lintRes.code, 0, lintRes.stdout);
+  assert.match(lintRes.stdout, /静态体检提醒.*缺少 @note/s, "distiller 验收时自动提示缺 @note");
+
+  // optimizer 冷却门禁：记录 optimizer 调用后，低失败率（<50%）脚本进入 14 天冷却不再重复出现在 inbox
+  invocations.write({ id: "iv-opt1", ts: now, ms: 3500, cmd: "run", name: "x-nav-nonote", mode: "action", exit: 0, status: "ok" });
+  invocations.write({ id: "iv-opt2", ts: now, ms: 3600, cmd: "run", name: "x-nav-nonote", mode: "action", exit: 0, status: "ok" });
+  const inboxBefore = await run("digest", "--inbox");
+  assert.match(inboxBefore.stdout, /x-nav-nonote/, "未冷却高耗时只读脚本出现在 inbox");
+  invocations.write({ id: "iv-opt3", ts: now, ms: 900, cmd: "run", name: "x-nav-nonote", mode: "staging", caller: { role: "optimizer", fromWindow: "x-nav-nonote" }, exit: 0, status: "ok" });
+  const inboxAfter = await run("digest", "--inbox");
+  assert.ok(!inboxAfter.stdout.includes("x-nav-nonote"), "optimizer 处理后进入 14 天冷却，不再重复出现在 inbox");
+
+  // 5) 裸 `--` 分隔符放行 + spr debug eval
+  const dashRun = await run("run", "x-existing", "--", "--q", "hello");
+  assert.equal(dashRun.code, 0, dashRun.stdout);
+  const evalOpen = await run("debug", "ev-demo", "navigate", "https://x.com/home");
+  assert.equal(evalOpen.code, 0, evalOpen.stdout);
+  const evalBad = await run("debug", "ev-demo", "eval");
+  assert.equal(evalBad.code, 3, "eval 缺表达式返回 exit 3");
+  const evalOk = await run("debug", "ev-demo", "eval", "document.title");
+  assert.equal(evalOk.code, 0, evalOk.stdout);
+  assert.match(evalOk.stdout, /^ok eval/, "spr debug eval 返回 ok eval");
+  assert.match(evalOk.stdout, /\(\) => \(document\.title\)/, "表达式自动包成箭头函数");
+  const evalFn = await run("debug", "ev-demo", "eval", "async () => location.href");
+  assert.equal(evalFn.code, 0, evalFn.stdout);
+  assert.match(evalFn.stdout, /async \(\) => location\.href/, "函数写法原样透传");
+  await run("debug", "ev-demo", "close");
 }
 
 console.log("commands.selfcheck ok");

@@ -58,11 +58,20 @@ const withJson = (res) => ({
  *    auth、authQuery 读到的值写盘前一律换成别名，不管名字像不像秘密。
  * 4. 前序请求：先 request 拿到 token，再 headers: { "x-token": r.json().token }（照观察里的「依赖」核对后写）。
  * headers 显式写的最后覆盖。默认走同源 robots.txt 共享暖页（极速零副作用）；若在暖页上缺 auth/authQuery、命中跨域 SSO 302 跳转，或只读请求（或 retryOnAuth: true）返回 401/403，框架自动驱逐坏暖页并升级打开一次真实页面（默认 origin/ 或指定的 warmUrl）续期重试，不再需要手工包 try/catch navigate。
+ * 若站点用 HTTP 200 返回业务级登录态过期（如 `{ code: -1, msg: "auth error" }`），可传判定函数 `retryOnAuth: (res) => res.ok && res.json()?.code === -1`，命中时自动升级续期并重发 1 次（落到登录页照常报错请用户登录）。
  * 被 401/403 拒时，失败输出里会写抄了什么、没抄什么、下一步；每次都变的头被拒，改用 waitRequest 或 DOM。
  * 和当前页面同 origin，或者当前页面自己往那个 origin 发过请求（a.com 页面调 api.a.com）的，在当前页面上发；否则在请求自己的 origin 上开页面发（同一个公司域名下的不同产品互不放行跨域）。
  */
 export async function request(options) {
-  return withJson(await call("request", options));
+  const retryCheck = typeof options?.retryOnAuth === "function" ? options.retryOnAuth : undefined;
+  const callOpts = retryCheck ? { ...options, retryOnAuth: true } : options;
+  const first = withJson(await call("request", callOpts));
+  if (retryCheck) {
+    let shouldRetry = false;
+    try { shouldRetry = Boolean(retryCheck(first)); } catch { shouldRetry = false; }
+    if (shouldRetry) return withJson(await call("request", { ...callOpts, forceEscalate: true }));
+  }
+  return first;
 }
 
 /**

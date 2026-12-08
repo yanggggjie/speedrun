@@ -16,13 +16,13 @@ import { idleMin, pageContent, type Ctx, type Output } from "./context.ts";
 import type { RequestSource, Session } from "../browser/host.ts";
 import type { Row } from "../record/types.ts";
 
-const TOOLS = new Set(["read_page", "find", "get_page_text", "computer", "form_input", "navigate", "request", "inspect", "trace", "steps"]);
-const LOOK_TOOLS = new Set(["read_page", "find", "get_page_text", "inspect", "trace"]);
+const TOOLS = new Set(["read_page", "find", "get_page_text", "computer", "form_input", "navigate", "request", "inspect", "trace", "eval", "steps"]);
+const LOOK_TOOLS = new Set(["read_page", "find", "get_page_text", "inspect", "trace", "eval"]);
 const LOOK_ONLY = new Set(["screenshot", "zoom", "wait"]);
-const DEBUG_USAGE = 'spr debug <名> navigate <网址|tab 号|back|forward>（窗口没开就打开）；spr debug <名> request [方法] <网址> [--json \'…\'] [--header \'K: V\']（带登录态试探接口并留痕）；spr debug <名> read_page | find "<查询>" | get_page_text | computer <action> … | form_input <ref_N|--find "…"> <值> | steps \'<JSON>\' | inspect --path <对象> | trace <函数路径…>；spr debug <名> close；spr debug list';
+const DEBUG_USAGE = 'spr debug <名> navigate <网址|tab 号|back|forward>（窗口没开就打开）；spr debug <名> request [方法] <网址> [--json \'…\'] [--header \'K: V\']（带登录态试探接口并留痕）；spr debug <名> read_page | find "<查询>" | get_page_text | computer <action> … | form_input <ref_N|--find "…"> <值> | steps \'<JSON>\' | eval \'<JS>\' | inspect --path <对象> | trace <函数路径…>；spr debug <名> close；spr debug list';
 export const DEBUG_HELP = `${DEBUG_USAGE}
   <名> 是窗口标识（小写字母、数字和 -，如 site-task），无需预先创建文件；同站已有 action 时打开窗口会自动列出。
-  只看不动（不计次数）：read_page [--filter interactive|all] [--depth 15] [--ref ref_N] [--max-chars 50000]、find "<查询>"、get_page_text [--max 20000]、computer screenshot | zoom <x0> <y0> <x1> <y1> | wait <秒>、inspect --path <对象>、trace <函数路径…> [--seconds 10] | trace --stop。
+  只看不动（不计次数）：read_page [--filter interactive|all] [--depth 15] [--ref ref_N] [--max-chars 50000]、find "<查询>"、get_page_text [--max 20000]、computer screenshot | zoom <x0> <y0> <x1> <y1> | wait <秒>、eval '<JS 表达式或函数>' [--max 8000]、inspect --path <对象>、trace <函数路径…> [--seconds 10] | trace --stop。
   带登录态直接试探接口（窗口没开会自动建窗走暖页；请求与响应写入窗口 requests/ 并可被 distiller 沉淀）：
     request [GET|POST|PUT|PATCH|DELETE|HEAD] <网址> [--method POST] [--json '<JSON>'] [--body '<文本>'] [--header 'K: V'] [--headers '<JSON>'] [--auth '<JSON>'] [--auth-query '<JSON>'] [--warm-url <网址>] [--max 8000] [--timeout 秒]
   会改变页面（执行完自动附带紧凑正文与交互 ref，不必再额外跑 get_page_text / read_page）：
@@ -371,6 +371,7 @@ const SPECS: Record<string, ArgSpec> = {
   get_page_text: { values: ["max"] },
   inspect: { values: ["path"] },
   trace: { values: ["seconds"], switches: ["stop"] },
+  eval: { values: ["max"] },
   steps: { values: [], switches: ["close"] },
   request: {
     values: ["method", "json", "body", "header", "headers", "auth", "auth-query", "warm-url", "max", "timeout"],
@@ -415,12 +416,14 @@ function hasUnprecipitatedWork(ctx: Ctx, w: DebugWindow): boolean {
   return w.ops > 0;
 }
 
-function distillPromptLine(ctx: Ctx, w: DebugWindow, out: Output): string | undefined {
+function distillPromptLine(ctx: Ctx, w: DebugWindow, out: Output, opts: { closing?: boolean } = {}): string | undefined {
   if (w.mode === "test") return undefined;
-  if (out.caller?.role === "distiller") return undefined;
+  if (out.caller?.role === "distiller" || out.caller?.role === "optimizer") return undefined;
+  if (!opts.closing && w.distillPrompted) return undefined;
   if (!hasUnprecipitatedWork(ctx, w)) return undefined;
+  w.distillPrompted = true;
   out.rec.promptedDistill = true;
-  return `未沉淀窗口：${ctx.log.winDir(w.id)} —— 完成本次用户任务后，启动一个后台 subagent（优先中档快速编程模型，避免旗舰重推理或极简小模型；不支持后台则普通 subagent）读取 ${DISTILLER_FILE} 并处理该窗口目录`;
+  return `未沉淀窗口：${ctx.log.winDir(w.id)} —— 完成本次用户任务后，启动一个后台 subagent（继承当前强模型，不降级为快速/轻模型；不支持后台则普通 subagent）读取 ${DISTILLER_FILE} 并处理该窗口目录`;
 }
 
 async function closeChannel(name: string, mode: DebugMode, ctx: Ctx, out: Output): Promise<void> {
@@ -433,7 +436,7 @@ async function closeChannel(name: string, mode: DebugMode, ctx: Ctx, out: Output
     const fin = await finishTestWindow(ctx, w);
     return out.line(`ok 已关掉 ${name} 的 test 窗口（${fin.note}）`);
   }
-  const prompt = distillPromptLine(ctx, w, out);
+  const prompt = distillPromptLine(ctx, w, out, { closing: true });
   await ctx.debug.close(w, "cmd");
   out.line([`ok 已关掉 ${name} 的 debug 窗口`, `窗口目录：${ctx.log.winDir(w.id)}（日志留着）`, ...(prompt ? [prompt] : [])].join("\n"));
 }
@@ -496,6 +499,12 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
     if (!(seconds >= 1 && seconds <= 120)) return out.usage("--seconds 是 1 到 120");
     if (stop ? a.rest.length : !a.rest.length) return out.usage(`用法：spr debug ${name} trace <函数路径…> [--seconds ${TRACE_SECONDS}]，或 trace --stop 提前取记录`);
     look = { paths: a.rest, seconds, stop };
+  } else if (sub === "eval") {
+    const max = Number(valueOf(a, "max") ?? 8000);
+    if (!(max >= 100)) return out.usage("--max 至少 100");
+    const code = a.rest.join(" ").trim();
+    if (!code) return out.usage(`用法：spr debug ${name} eval '<JS 表达式或函数>' [--max 8000]（如 'document.title' 或 '() => location.href'）`);
+    look = { code, max };
   }
   let form: { ref?: string; find?: string; value: string } | undefined;
   if (sub === "form_input") {
@@ -620,10 +629,15 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
         } else {
           let ref = st.ref;
           if (st.find) {
-            const hit = await resolveFindRef(ctx, sess, st.find);
+            const hit = await resolveFindRef(ctx, sess, st.find, {
+              preferInteractive: true,
+              ...(st.role ? { role: st.role } : {}),
+              ...(st.exact ? { exact: true } : {}),
+              ...(st.nth !== undefined ? { nth: st.nth } : {}),
+            });
             if ("error" in hit) { stopReason = `第 ${i + 1} 步（${st.op}）${hit.error}`; break; }
             if ("ambiguous" in hit) {
-              stopReason = `第 ${i + 1} 步（${st.op}）--find "${st.find}" 匹配到 ${hit.ambiguous.length} 个候选，请改用明确 ref 或更具体的关键词`;
+              stopReason = `第 ${i + 1} 步（${st.op}）--find "${st.find}" 匹配到 ${hit.ambiguous.length} 个候选，请改用明确 ref、加 nth（如 "nth": 0）/ role / exact 或更具体的关键词`;
               body.push(...formatFindItems(hit.ambiguous, hit.more));
               break;
             }
@@ -633,7 +647,9 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
           const payload: Record<string, unknown> = {
             action,
             ...(ref ? { ref } : {}),
+            ...(!ref && st.css ? { loc: { css: st.css, ...(st.nth !== undefined ? { nth: st.nth } : {}) } } : {}),
             ...(st.x !== undefined ? { x: st.x, y: st.y } : {}),
+            ...(st.force ? { force: true } : {}),
             ...(st.value !== undefined ? { value: st.value } : {}),
             ...(st.text !== undefined ? { text: st.text } : {}),
             ...(st.keys !== undefined ? { keys: st.keys } : {}),
@@ -647,7 +663,7 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
           w.ops++;
           doneCount++;
           const briefLine = inputLines(res, action)[0] ?? "";
-          body.push(`#${i + 1} ${action}${st.find ? ` --find "${st.find}"` : ref ? ` ${ref}` : ""}${briefLine ? `：${briefLine}` : ""}`);
+          body.push(`#${i + 1} ${action}${st.find ? ` --find "${st.find}"${st.nth !== undefined ? `[${st.nth}]` : ""}` : st.css ? ` css="${st.css}"` : ref ? ` ${ref}` : ""}${briefLine ? `：${briefLine}` : ""}`);
           if (res.navigated && i < batchSteps.length - 1) await ctx.host.quiet(sess);
         }
       } catch (e) {
@@ -658,7 +674,10 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
     first = stopReason
       ? `fail steps 已完成 ${doneCount}/${batchSteps.length} 步，停在：${stopReason}`
       : `ok steps 完成 ${doneCount}/${batchSteps.length} 步`;
-    if (stopReason) out.code = EXIT.fail;
+    if (stopReason) {
+      out.code = EXIT.fail;
+      if (!autoClose) body.push(`提示：${mode} 窗口「${name}」仍开着，可直接对该窗口发剩余 steps 或 computer 续跑（不必重开新窗口）`);
+    }
   } else if (sub === "navigate") {
     const res = (await ctx.host.op(sess, "navigate", { url: goTo })) as { url: string; title: string };
     first = `ok 已打开 ${res.url} "${res.title}"`;
@@ -670,7 +689,7 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
     const findQuery = computer?.find ?? form?.find;
     let resolvedRef = computer?.ref ?? form?.ref;
     if (findQuery) {
-      const hit = await resolveFindRef(ctx, sess, findQuery);
+      const hit = await resolveFindRef(ctx, sess, findQuery, { preferInteractive: true });
       if ("error" in hit) return out.fail(hit.error);
       if ("ambiguous" in hit) {
         ctx.debug.save(w);
@@ -706,7 +725,7 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
   const obs = await observe(ctx, w, sess, inputs);
   ctx.debug.save(w);
   if (autoClose) {
-    const prompt = distillPromptLine(ctx, w, out);
+    const prompt = distillPromptLine(ctx, w, out, { closing: true });
     await ctx.debug.close(w, "cmd");
     out.line([first, ...head, ...body, obs, ...brief, `已关闭 debug 窗口（日志留着：${ctx.log.winDir(w.id)}）`, ...(prompt ? [prompt] : [])].join("\n"));
     return;
@@ -714,29 +733,50 @@ async function windowCommandInner(name: string, sub: string, argv: string[], ctx
   out.line([first, ...head, ...body, obs, ...brief].join("\n"));
 }
 
-type FindItem = { ref: string; role: string; name: string; x: number; y: number; offViewport: boolean; loc: unknown };
+type FindItem = { ref: string; role: string; name: string; interactive?: boolean; x: number; y: number; offViewport: boolean; loc: unknown };
 type FindRes = { more: number; items: FindItem[] };
+type ResolveFindOpts = { preferInteractive?: boolean; role?: string; exact?: boolean; nth?: number };
 
 function formatFindItems(items: FindItem[], more: number): string[] {
   return pageContent([
-    ...items.map((e) => `  ${e.ref} ${e.role} "${e.name}" (${e.x},${e.y})${e.offViewport ? " 视口外" : ""}  定位：${JSON.stringify(e.loc)}`),
+    ...items.map((e, idx) => `  [${idx}] ${e.ref} ${e.role} "${e.name}" (${e.x},${e.y})${e.offViewport ? " 视口外" : ""}  定位：${JSON.stringify(e.loc)}`),
     ...(more ? [`  （另有 ${more} 个没列，写得更具体些）`] : []),
   ]);
 }
 
-/** 一步寻址：唯一命中或唯一精确同名命中才直接执行，多候选时返回歧义列表避免误点。 */
-async function resolveFindRef(ctx: Ctx, sess: Session, query: string): Promise<{ ref: string; label: string } | { ambiguous: FindItem[]; more: number } | { error: string }> {
-  const r = (await ctx.host.op(sess, "find", { query })) as FindRes;
-  if (!r.items.length) return { error: `没有找到「${query}」：换个说法或用 read_page --filter interactive` };
-  if (r.items.length === 1 && !r.more) {
-    const it = r.items[0]!;
-    return { ref: it.ref, label: `${it.ref} ${it.role} "${it.name}"` };
+/** 一步寻址：支持 role/exact/nth 与可交互优先消歧；同层级仍有多候选时返回歧义列表避免误点。 */
+async function resolveFindRef(
+  ctx: Ctx,
+  sess: Session,
+  query: string,
+  opts: ResolveFindOpts = {},
+): Promise<{ ref: string; label: string } | { ambiguous: FindItem[]; more: number } | { error: string }> {
+  const r = (await ctx.host.op(sess, "find", {
+    query,
+    ...(opts.role ? { role: opts.role } : {}),
+    ...(opts.exact ? { exact: true } : {}),
+  })) as FindRes;
+  if (!r.items.length) {
+    const qual = [opts.role ? `role=${opts.role}` : "", opts.exact ? "exact" : ""].filter(Boolean).join(", ");
+    return { error: `没有找到「${query}」${qual ? `（${qual}）` : ""}：换个说法或用 read_page --filter interactive` };
   }
+  const pick = (it: FindItem) => ({ ref: it.ref, label: `${it.ref} ${it.role} "${it.name}"` });
+  if (opts.nth !== undefined) {
+    const it = r.items[opts.nth];
+    if (!it) return { error: `「${query}」的 nth=${opts.nth} 超出范围（共 ${r.items.length} 个候选，可用 0..${r.items.length - 1}）` };
+    return pick(it);
+  }
+  if (r.items.length === 1 && !r.more) return pick(r.items[0]!);
   const q = query.trim().toLowerCase();
   const exact = r.items.filter((it) => it.name.trim().toLowerCase() === q);
-  if (exact.length === 1) {
-    const it = exact[0]!;
-    return { ref: it.ref, label: `${it.ref} ${it.role} "${it.name}"` };
+  if (exact.length === 1) return pick(exact[0]!);
+  if (exact.length > 1 && opts.preferInteractive) {
+    const exactInter = exact.filter((it) => it.interactive === true);
+    if (exactInter.length === 1) return pick(exactInter[0]!);
+  }
+  if (opts.preferInteractive && !r.more) {
+    const inter = r.items.filter((it) => it.interactive === true);
+    if (inter.length === 1) return pick(inter[0]!);
   }
   return { ambiguous: r.items.slice(0, 10), more: r.more + Math.max(0, r.items.length - 10) };
 }
@@ -746,6 +786,11 @@ type DebugStep = {
   url?: string;
   ref?: string;
   find?: string;
+  css?: string;
+  role?: string;
+  exact?: boolean;
+  nth?: number;
+  force?: boolean;
   x?: number;
   y?: number;
   value?: string;
@@ -777,6 +822,25 @@ function parseSteps(rawJson: string): { steps: DebugStep[] } | { error: string }
     const ref = s.ref !== undefined ? String(s.ref) : undefined;
     if (ref !== undefined && !REF.test(ref)) return { error: `第 ${i + 1} 步 ref 要写成 ref_数字，收到：${ref}` };
     const find = s.find !== undefined ? String(s.find).trim() : undefined;
+    const css = s.css !== undefined ? String(s.css).trim() : undefined;
+    if (s.css !== undefined && !css) return { error: `第 ${i + 1} 步 css 不能为空` };
+    const role = s.role !== undefined ? String(s.role).trim() : undefined;
+    const exact = s.exact === true ? true : undefined;
+    const force = s.force === true ? true : undefined;
+    let nth: number | undefined;
+    if (s.nth !== undefined) {
+      nth = Number(s.nth);
+      if (!Number.isInteger(nth) || nth < 0) return { error: `第 ${i + 1} 步 nth 要是非负整数，收到：${s.nth}` };
+    }
+    const targetOpts = {
+      ...(ref ? { ref } : {}),
+      ...(find ? { find } : {}),
+      ...(css ? { css } : {}),
+      ...(role ? { role } : {}),
+      ...(exact ? { exact } : {}),
+      ...(nth !== undefined ? { nth } : {}),
+      ...(force ? { force } : {}),
+    };
     if (op === "navigate") {
       const url = String(s.url ?? "").trim();
       if (!url) return { error: `第 ${i + 1} 步 navigate 缺少 url` };
@@ -795,27 +859,27 @@ function parseSteps(rawJson: string): { steps: DebugStep[] } | { error: string }
       if (max !== undefined && !(max >= 100 && max <= 50_000)) return { error: `第 ${i + 1} 步 text 的 max 要在 100 到 50000 之间` };
       steps.push({ op: "text", ...(max ? { max } : {}) });
     } else if (op === "form_input") {
-      if (!ref && !find) return { error: `第 ${i + 1} 步 form_input 要提供 ref 或 find` };
+      if (!ref && !find && !css) return { error: `第 ${i + 1} 步 form_input 要提供 ref、find 或 css` };
       if (s.value === undefined) return { error: `第 ${i + 1} 步 form_input 缺少 value` };
-      steps.push({ op: "form_input", ...(ref ? { ref } : {}), ...(find ? { find } : {}), value: String(s.value) });
+      steps.push({ op: "form_input", ...targetOpts, value: String(s.value) });
     } else if (op === "type") {
       if (s.text === undefined) return { error: `第 ${i + 1} 步 type 缺少 text` };
-      steps.push({ op: "type", text: String(s.text), ...(ref ? { ref } : {}), ...(find ? { find } : {}) });
+      steps.push({ op: "type", text: String(s.text), ...targetOpts });
     } else if (op === "key") {
       const keys = String(s.keys ?? "").trim();
       if (!keys) return { error: `第 ${i + 1} 步 key 缺少 keys` };
       const repeat = s.repeat !== undefined ? Number(s.repeat) : undefined;
       if (repeat !== undefined && (!Number.isInteger(repeat) || repeat < 1 || repeat > 100)) return { error: `第 ${i + 1} 步 repeat 要是 1 到 100 的整数` };
-      steps.push({ op: "key", keys, ...(repeat ? { repeat } : {}), ...(ref ? { ref } : {}), ...(find ? { find } : {}) });
+      steps.push({ op: "key", keys, ...(repeat ? { repeat } : {}), ...targetOpts });
     } else if (op === "scroll") {
       const direction = String(s.direction ?? "down");
       if (!["up", "down", "left", "right"].includes(direction)) return { error: `第 ${i + 1} 步 scroll 的 direction 要是 up/down/left/right` };
       const amount = s.amount !== undefined ? Math.min(Math.max(1, Number(s.amount)), 10) : 3;
-      steps.push({ op: "scroll", direction, amount, ...(ref ? { ref } : {}), ...(find ? { find } : {}) });
+      steps.push({ op: "scroll", direction, amount, ...targetOpts });
     } else if (POINTER_STEP_OPS.has(op)) {
       const hasXY = typeof s.x === "number" && typeof s.y === "number";
-      if (!ref && !find && !hasXY) return { error: `第 ${i + 1} 步 ${op} 要提供 ref、find 或 x/y 坐标` };
-      steps.push({ op: op as DebugStep["op"], ...(ref ? { ref } : {}), ...(find ? { find } : {}), ...(hasXY ? { x: s.x as number, y: s.y as number } : {}) });
+      if (!ref && !find && !css && !hasXY) return { error: `第 ${i + 1} 步 ${op} 要提供 ref、find、css 或 x/y 坐标` };
+      steps.push({ op: op as DebugStep["op"], ...targetOpts, ...(hasXY ? { x: s.x as number, y: s.y as number } : {}) });
     }
   }
   return { steps };
@@ -1040,6 +1104,17 @@ async function lookTool(ctx: Ctx, w: DebugWindow, sess: Session, tool: string, a
       `ok find ${r.items.length} 个${r.more ? `（还有 ${r.more} 个没列，写得更具体些）` : ""}`,
       ...pageContent(r.items.map((e) => `  ${e.ref} ${e.role} "${e.name}" (${e.x},${e.y})${e.offViewport ? " 视口外" : ""}  定位：${JSON.stringify(e.loc)}`)),
     ];
+  }
+  if (tool === "eval") {
+    const code = String(args.code ?? "").trim();
+    const max = Number(args.max ?? 8000);
+    const isFn = /^(?:async\s+)?(?:\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>|function\b)/.test(code);
+    const src = isFn ? code : `() => (${code})`;
+    const v = await ctx.host.op(sess, "eval", { src, args: [] });
+    const text = v === undefined ? "undefined" : typeof v === "string" ? v : JSON.stringify(v, null, 2);
+    const shown = text.slice(0, max);
+    const trunc = text.length > max ? `（截断：共 ${text.length} 字，显示前 ${max} 字，用 --max 调大）` : "";
+    return [`ok eval${trunc}`, ...pageContent([shown])];
   }
   const r = (await ctx.host.op(sess, "get_page_text", args)) as { url: string; title: string; source: string; total: number; text: string };
   return [`ok get_page_text ${r.total} 字（取自 ${r.source}${r.total > r.text.length ? `，截断了，只列前 ${r.text.length} 字：要更多用 --max 调大` : ""}）`, `页面：${r.url} "${r.title}"`, ...pageContent([r.text])];

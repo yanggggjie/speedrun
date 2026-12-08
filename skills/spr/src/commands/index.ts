@@ -7,8 +7,9 @@ import { EXIT_TABLE, USAGE, handshakeStatusFromError, formatHandshakeStdout } fr
 import { LOG_LIMITS, MB } from "../utils/constants.ts";
 import { draftActions, formatActionLine, searchActions, syncActionIndex } from "../run/actions.ts";
 import { Output, type CallerInfo, type Ctx } from "./context.ts";
-import { InvocationLog } from "../record/invocations.ts";
+import { InvocationLog, formatActionStat } from "../record/invocations.ts";
 import { debugCommand, testCommand } from "./debug.ts";
+import { DIGEST_USAGE, digestCommand } from "./digest.ts";
 import { RUN_USAGE, runCommand as runRun } from "./run.ts";
 
 export type { Ctx, CallerInfo } from "./context.ts";
@@ -25,8 +26,8 @@ function loggedName(argv: string[]): string | undefined {
     if (rest.some((a) => a === "-h" || a === "--help")) return undefined;
     for (let i = 0; i < rest.length; i++) {
       const a = rest[i]!;
-      if (a === "--timeout" || a === "--output" || a === "-o") { i++; continue; }
-      if (a.startsWith("--timeout=") || a.startsWith("--output=") || a.startsWith("-o=")) continue;
+      if (a === "--timeout" || a === "--output" || a === "-o" || a === "--file") { i++; continue; }
+      if (a.startsWith("--timeout=") || a.startsWith("--output=") || a.startsWith("-o=") || a.startsWith("--file=")) continue;
       if (!a.startsWith("-")) return a;
     }
     return undefined;
@@ -67,6 +68,7 @@ async function execute(argv: string[], ctx: Ctx, out: Output): Promise<{ stdout:
       case "tabs": if (args.length) out.usage(`spr tabs 不接受参数，收到：${args.join(" ")}`); else await tabsCommand(ctx, out); break;
       case "status": if (args.length) out.usage(`spr status 不接受参数，收到：${args.join(" ")}`); else statusCommand(ctx, out); break;
       case "ls": case "list": lsCommand(args, ctx, out); break;
+      case "digest": digestCommand(args, ctx, out); break;
       case "run": await runRun(args, ctx, out); break;
       case "debug": await debugCommand(args, ctx, out); break;
       case "test": await testCommand(args, ctx, out); break;
@@ -94,6 +96,7 @@ const HELP = `speedrun 的命令（输出第一行是 ok / fail）
     spr test <名> navigate <网址|tab 号> [--close] | steps '<JSON>' [--close] | computer … | form_input … | request …
     spr test <名> close；spr test list
   其它：spr status | tabs | doctor [--json]；spr daemon restart
+  沉淀与优化摘要：${DIGEST_USAGE}
   细节：spr debug --help；spr test --help；spr run --help
 ${EXIT_TABLE}`;
 
@@ -105,9 +108,10 @@ function lsCommand(args: string[], ctx: Ctx, out: Output): void {
     out.line(`ok 没有匹配「${query}」的 action（索引：${indexFile}；直接 spr debug <名> navigate <网址>）`);
     return;
   }
+  const stats = ctx.invocations?.actionStats(14);
   const max = 40;
   out.line(`ok ${list.length} 个 action${query ? `（匹配「${query}」）` : ""}${list.length > max ? `（只列前 ${max} 个，完整索引：${indexFile}）` : ""}`);
-  for (const a of list.slice(0, max)) out.line(`  ${formatActionLine(a)}`);
+  for (const a of list.slice(0, max)) out.line(`  ${formatActionLine(a, formatActionStat(stats?.get(a.name)))}`);
 }
 
 const TABS_MAX = 50;
@@ -129,6 +133,16 @@ function statusCommand(ctx: Ctx, out: Output): void {
   out.line(`日志：debug 窗口 ${ctx.log.listWindows("debug").length} 个窗口，时间线和请求文件 ${mb(u.debug.light)}MB / ${LOG_LIMITS.totalLight / MB}MB，响应体、页面和截图 ${mb(u.debug.heavy)}MB / ${LOG_LIMITS.totalHeavy / MB}MB；run 窗口日志 ${ctx.log.listWindows("run").length} 个；test 窗口现场 ${ctx.log.listWindows("test").length} 个；最新编号 #${ctx.log.lastSeq()}`);
   const drafts = draftActions(ctx.log.dir);
   if (drafts.length) out.line(`还没跑通的 draft（@status draft）：${drafts.map((t) => `${t.name}（${t.site ?? "unknown"}${t.write ? "，@write" : ""}）`).join("、")}；真跑成功一次就变成 verified；带 @write 的等用户真要做这件事时再跑，不用为了变成 verified 去真发`);
+  const stats = ctx.invocations?.actionStats(14);
+  if (stats?.size) {
+    const hot = [...stats.entries()]
+      .filter(([, s]) => s.n >= 3 && (s.p50Ms >= 3000 || s.failRate >= 0.3))
+      .sort((a, b) => b[1].totalMs - a[1].totalMs)
+      .slice(0, 5);
+    if (hot.length) {
+      out.line(`近期高耗时/高失败 action（近 14 天 Top ${hot.length}）：${hot.map(([n, s]) => `${n}（${s.n}次，${formatActionStat(s)}，累计 ${(s.totalMs / 1000).toFixed(1)}s）`).join("、")}`);
+    }
+  }
   out.line(`debug 窗口：spr debug list`);
   out.line(`目录：debug 窗口 ${path.join(ctx.log.root, "debug-windows")}，run 窗口 ${path.join(ctx.log.root, "run-windows")}，站点目录 ${ctx.log.dir}（每个站点：endpoints.json 和 action 文件），helpers ${path.join(ctx.log.root, "helpers")}`);
 }

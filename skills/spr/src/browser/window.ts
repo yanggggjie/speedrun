@@ -43,6 +43,13 @@ function raceAbort<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/** 站点级运行态（纯内存，随 daemon 启停清零）：统一管理暖页隔离、网络不可达熔断与跨调用 429/461 冷却水位。 */
+type OriginState = {
+  warmQuarantineUntil?: number;
+  unreachableUntil?: number;
+  cooldownUntil?: number;
+};
+
 /**
  * speedrun 窗口：agent 干活的地方。所有 tab 都在 Chrome 顶部全局唯一的黄色折叠「speedrun」组里（组纯做 UI 收纳，由扩展自治）；
  * daemon 只围绕 WindowScope 与 tabId 管理归属与生命周期。两种窗口，key 就是窗口的名字：
@@ -58,8 +65,8 @@ export class AgentWindows {
   private readonly tabs = new Map<number, TabEntry>();
   /** 同窗口同 origin 的单飞开暖页去重：并发 10 个 request() 只开 1 个 robots.txt 标签页。 */
   private readonly openingFetch = new Map<string, Promise<number>>();
-  /** 确定性不可用 robots.txt 暖页的内存隔离表（origin → 过期时间戳），不落盘，TTL 到期后自动恢复试探。 */
-  private readonly badWarmOrigins = new Map<string, number>();
+  /** 站点运行态大脑（origin → 隔离/熔断/冷却时间戳），不落盘，TTL 到期后自动恢复。 */
+  private readonly originStates = new Map<string, OriginState>();
   private idler: ReturnType<typeof setInterval> | undefined;
   private readonly tabIdleMs: number;
   private readonly fetchPoolTtlMs: number;
@@ -128,15 +135,64 @@ export class AgentWindows {
     return false;
   }
 
+  private originState(origin: string): OriginState {
+    let st = this.originStates.get(origin);
+    if (!st) {
+      st = {};
+      this.originStates.set(origin, st);
+    }
+    return st;
+  }
+
+  private pruneOriginIfEmpty(origin: string, st: OriginState): void {
+    if (st.warmQuarantineUntil === undefined && st.unreachableUntil === undefined && st.cooldownUntil === undefined) {
+      this.originStates.delete(origin);
+    }
+  }
+
   isWarmQuarantined(origin: string, now = Date.now()): boolean {
-    const until = this.badWarmOrigins.get(origin);
-    if (until === undefined) return false;
-    if (now >= until) { this.badWarmOrigins.delete(origin); return false; }
+    const st = this.originStates.get(origin);
+    if (!st || st.warmQuarantineUntil === undefined) return false;
+    if (now >= st.warmQuarantineUntil) { st.warmQuarantineUntil = undefined; this.pruneOriginIfEmpty(origin, st); return false; }
     return true;
   }
 
   quarantineWarm(origin: string, ttlMs = 10 * 60_000): void {
-    this.badWarmOrigins.set(origin, Date.now() + ttlMs);
+    this.originState(origin).warmQuarantineUntil = Date.now() + ttlMs;
+  }
+
+  /** 整站刚撞浏览器错误页（网络/DNS/TLS 不可达）时的短熔断剩余毫秒；到期自动恢复试探。 */
+  originUnreachableMs(origin: string, now = Date.now()): number {
+    const st = this.originStates.get(origin);
+    if (!st || st.unreachableUntil === undefined) return 0;
+    if (now >= st.unreachableUntil) { st.unreachableUntil = undefined; this.pruneOriginIfEmpty(origin, st); return 0; }
+    return st.unreachableUntil - now;
+  }
+
+  markOriginUnreachable(origin: string, ttlMs = 60_000): void {
+    this.originState(origin).unreachableUntil = Date.now() + ttlMs;
+  }
+
+  clearOriginUnreachable(origin: string): void {
+    const st = this.originStates.get(origin);
+    if (!st || st.unreachableUntil === undefined) return;
+    st.unreachableUntil = undefined;
+    this.pruneOriginIfEmpty(origin, st);
+  }
+
+  /** 跨调用共享的 429/461 限流冷却剩余毫秒。 */
+  originCooldownMs(origin: string, now = Date.now()): number {
+    const st = this.originStates.get(origin);
+    if (!st || st.cooldownUntil === undefined) return 0;
+    if (now >= st.cooldownUntil) { st.cooldownUntil = undefined; this.pruneOriginIfEmpty(origin, st); return 0; }
+    return st.cooldownUntil - now;
+  }
+
+  noteOriginRateLimit(origin: string, waitMs = 3_000): void {
+    const clamped = Math.max(1_500, Math.min(20_000, Math.round(waitMs)));
+    const until = Date.now() + clamped;
+    const st = this.originState(origin);
+    if ((st.cooldownUntil ?? 0) < until) st.cooldownUntil = until;
   }
 
   /**

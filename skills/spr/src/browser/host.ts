@@ -57,6 +57,10 @@ const pathOf = (url: string): string => { try { return new URL(url).pathname; } 
 export type HostDeps = { link: Pick<ExtensionLink, "request">; win: AgentWindows; ingest: Ingestor; raw: RawStore };
 
 const NAVIGATED = /frame.*(removed|detached)|context.*(destroyed|invalidated)|navigat|Cannot access contents|No tab with id/i;
+/** 页面瞬时跳转时可安全重试 1 次的只读页面函数（不含 input/fetch 等可能有副作用的调用）。 */
+const SAFE_NAV_RETRY_FNS = new Set(["readPage", "pageText", "findElements", "authRead", "query", "authSnapshot"]);
+/** Cloudflare Turnstile / WAF 挑战页特征标题。 */
+const CHALLENGE_TITLE = /just a moment|attention required|checking your browser|ddos-guard|请稍候/i;
 const originOf = (url: string): string => new URL(url).origin;
 
 function withTimeout<T>(p: Promise<T>, ms: number, what: string, signal?: AbortSignal): Promise<T> {
@@ -285,11 +289,20 @@ export class RunHost {
       const res = (await withTimeout(this.d.link.request("call", { tabId: tab, fn, args }, linkTimeout), timeoutMs, "页面调用", signal)) as { v: unknown };
       return res.v;
     } catch (e) {
-      // 标签页被关了（用户关了窗口、暖页被回收）：在同一个站点重新拿一个再试一次
+      const msg = e instanceof Error ? e.message : String(e);
       const s = this.byTab.get(tab);
-      if (!/No tab with id|只能在 speedrun 自己的标签页/.test(e instanceof Error ? e.message : String(e)) || !s || !s.origin || s.tab !== tab) throw e;
+      // 1) 读操作撞上 SPA 瞬时跳转（navigating）：短退避 250ms 重试 1 次（不重发写操作）
+      if (SAFE_NAV_RETRY_FNS.has(fn) && /页面在跳转（navigating）/.test(msg) && !signal?.aborted) {
+        await new Promise((r) => setTimeout(r, 250));
+        const res = (await withTimeout(this.d.link.request("call", { tabId: tab, fn, args }, linkTimeout), timeoutMs, "页面调用", signal)) as { v: unknown };
+        return res.v;
+      }
+      // 2) 标签页被关了，或纯 HTTP 共享暖页的 Frame 0 被回收/重建：驱逐旧 tab 并原地重拿一个重试 1 次
+      const recoverableTabLoss = /No tab with id|只能在 speedrun 自己的标签页/.test(msg) || (Boolean(s?.fetchOnly) && /Frame with ID 0 was removed/i.test(msg));
+      if (!recoverableTabLoss || !s || !s.origin || s.tab !== tab) throw e;
       const origin = s.origin;
       const wasFetch = s.fetchOnly;
+      await this.d.win.evictTab?.(tab).catch(() => {});
       this.d.win.removeTab?.(tab);
       this.byTab.delete(tab);
       s.tab = undefined;
@@ -314,7 +327,7 @@ export class RunHost {
   }
 
   async op(s: Session, name: string, a: any): Promise<unknown> {
-    if (s.inlineOnly) throw new Error(`spr run -e 里只能调用 action("名字", 参数) 和 sleep(ms)，不能直接操作页面或发 request：临时试探接口请用 spr debug <窗口名> request <网址>（自动留痕并可沉淀），正式复用写成 ~/.speedrun/action/<站点>/<名字>.js`);
+    if (s.inlineOnly) throw new Error(`spr run -e 里只能调用 action("名字", 参数)、batch(...) 和 sleep(ms)，不能直接操作页面或发 request：临时试探接口请用 spr debug <窗口名> request <网址>（自动留痕并可沉淀），正式复用写成 ~/.speedrun/action/<站点>/<名字>.js`);
     const t0 = Date.now();
     const timed = <T>(p: Promise<T>, bucket: keyof RunPerf, opName: keyof RunOps): Promise<T> => p.finally(() => this.addStat(s.key, bucket, Date.now() - t0, opName));
     switch (name) {
@@ -386,8 +399,11 @@ export class RunHost {
     const signal = this.d.win.signalOf?.(s.key);
     return this.log(tab, "navigate", safe.bareUrl, { bareUrl: safe.bareUrl, query: safe.query }, async () => {
       const res = (await withTimeout(this.d.link.request("goto", { tabId: tab, url: url.href, wait: true, waitMs: GOTO_WAIT_MS }), a.timeout ?? STEP_TIMEOUT_MS, "打开页面", signal)) as { url: string; title: string; loaded?: boolean };
-      this.d.win.moved(tab, originOf(res.url || url.href));
-      s.origin = originOf(res.url || url.href);
+      const landedOrigin = originOf(res.url || url.href);
+      this.d.win.clearOriginUnreachable?.(url.origin);
+      if (landedOrigin !== url.origin) this.d.win.clearOriginUnreachable?.(landedOrigin);
+      this.d.win.moved(tab, landedOrigin);
+      s.origin = landedOrigin;
       s.fresh = true;
       if (a.settle) await this.quiet(s);
       return { url: res.url, title: res.title };
@@ -421,7 +437,32 @@ export class RunHost {
       await this.d.win.evictTab?.(oldTab);
     }
     const openUrl = warmUrl?.trim() ? warmUrl.trim() : `${target.origin}/`;
-    const nav = await this.navigate(s, { url: openUrl, settle: true });
+    let nav: { url: string; title: string };
+    try {
+      nav = await this.navigate(s, { url: openUrl, settle: true });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/页面加载失败（浏览器错误页|chrome-error:/i.test(msg)) {
+        this.d.win.markOriginUnreachable?.(target.origin, 60_000);
+      }
+      throw e;
+    }
+    // 若落入 Cloudflare Turnstile / WAF 挑战页，短等挑战自动跳离（至多 8s），避免 0.9s 后立刻重发撞回 403
+    if (CHALLENGE_TITLE.test(nav.title) && s.tab !== undefined) {
+      const signal = this.d.win.signalOf?.(s.key);
+      const deadline = Date.now() + 8_000;
+      while (Date.now() < deadline && !signal?.aborted) {
+        await new Promise((r) => setTimeout(r, 400));
+        try {
+          const tabs = ((await this.d.link.request("tabs")) as { tabs: { tabId: number; url: string; title: string }[] }).tabs;
+          const cur = tabs.find((t) => t.tabId === s.tab);
+          if (cur && cur.title && !CHALLENGE_TITLE.test(cur.title)) {
+            nav = { url: cur.url || nav.url, title: cur.title };
+            break;
+          }
+        } catch { break; }
+      }
+    }
     let navOrigin = "";
     try { navOrigin = new URL(nav.url).origin; } catch {}
     if (isLoginUrl(nav.url) && (!isLoginUrl(openUrl) || navOrigin !== target.origin)) {
@@ -437,10 +478,24 @@ export class RunHost {
    * 只用这次窗口里的原始请求，不用以前或别的窗口的。
    * 默认走 origin/robots.txt 共享暖页（极速零副作用）；若在暖页上缺 Cookie、撞跨域 SSO 302 或幂等请求被 401/403 拒，框架自动升级打开一次真实页续期重试（至多 1 次）。
    */
-  private async request(s: Session, a: { url: string; method?: string; headers?: Record<string, string>; json?: unknown; body?: string; auth?: Record<string, string>; authQuery?: Record<string, string>; timeout?: number; warmUrl?: string; retryOnAuth?: boolean }): Promise<unknown> {
+  private async request(s: Session, a: { url: string; method?: string; headers?: Record<string, string>; json?: unknown; body?: string; auth?: Record<string, string>; authQuery?: Record<string, string>; timeout?: number; warmUrl?: string; retryOnAuth?: boolean; forceEscalate?: boolean }): Promise<unknown> {
     const method = (a.method ?? (a.json !== undefined || a.body !== undefined ? "POST" : "GET")).toUpperCase();
     let initialTarget: URL;
     try { initialTarget = new URL(a.url); } catch { throw new Error(`request 需要完整的网址：${a.url}`); }
+    // 站点运行态熔断与跨调用限流冷却：网络刚确认不可达时快失败，不再重复等 21s；429/461 冷却期内按水位退避
+    const unreachableMs = this.d.win.originUnreachableMs?.(initialTarget.origin) ?? 0;
+    if (unreachableMs > 0) {
+      throw new Error(`站点 ${initialTarget.origin} 刚刚网络不可达（浏览器错误页），${Math.ceil(unreachableMs / 1000)}s 后自动恢复试探`);
+    }
+    const cooldownMs = this.d.win.originCooldownMs?.(initialTarget.origin) ?? 0;
+    if (cooldownMs > 8_000) {
+      throw new Error(`站点 ${initialTarget.origin} 正在限流冷却（剩余 ${Math.ceil(cooldownMs / 1000)}s），请稍后重试`);
+    }
+    if (cooldownMs > 0) {
+      const signal = this.d.win.signalOf?.(s.key);
+      if (signal?.aborted) throw new Error(`窗口 ${s.key} 已关闭`);
+      await new Promise((r) => setTimeout(r, cooldownMs));
+    }
     // 在当前页面上发：和它同 origin，或者这个页面在这次窗口里自己往这个 origin 发过请求（跨域是页面本来就在做的，CORS 放行）。
     // 只看注册域名不够：同一个公司域名下的不同产品（a.example.com 和 b.example.com）互不放行跨域，从别的页面发会被 403。其余在请求自己的 origin 上走共享暖页发
     let tab: number;
@@ -449,7 +504,10 @@ export class RunHost {
       /暖页.*未就绪|Cannot access contents of url|showing error page|chrome-error:|页面里没有 speedrun 的脚本/i.test(
         e instanceof Error ? e.message : String(e),
       );
-    if (s.tab !== undefined && s.origin && (s.origin === initialTarget.origin || this.pageCalled(s, initialTarget.origin))) {
+    if (a.forceEscalate) {
+      escalated = true;
+      tab = await this.escalateWarmPage(s, initialTarget, a.warmUrl);
+    } else if (s.tab !== undefined && s.origin && (s.origin === initialTarget.origin || this.pageCalled(s, initialTarget.origin))) {
       s.lastUsed = Date.now();
       tab = s.tab;
     } else if (this.d.win.isWarmQuarantined?.(initialTarget.origin)) {
@@ -559,6 +617,10 @@ export class RunHost {
         escalated = true;
         tab = await this.escalateWarmPage(s, target, a.warmUrl);
         continue;
+      }
+      if (rawRes.status === 429 || rawRes.status === 461) {
+        const waitMs = rawRes.status === 461 ? 5_000 : 3_000;
+        this.d.win.noteOriginRateLimit?.(target.origin, waitMs);
       }
       if (rawRes.status === 401 || rawRes.status === 403) this.rejected.set(s.key, rejectHint(endpoint, rawRes.status, source));
       return rawRes;

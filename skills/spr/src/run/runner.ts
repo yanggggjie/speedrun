@@ -1,12 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Worker } from "node:worker_threads";
-import { ACTION_DIR, ACTION_TIMEOUT_MS, HELPERS_DIR, SESSION_DIR } from "../utils/constants.ts";
+import { ACTION_DIR, ACTION_TIMEOUT_MS, HELPERS_DIR, SESSION_DIR, STAGING_DIR } from "../utils/constants.ts";
 import { RunHost, Session, type FailurePage, type RunOps, type RunPerf } from "../browser/host.ts";
 import type { AgentWindows } from "../browser/window.ts";
 import type { WindowLog } from "../record/windowlog.ts";
 import { LOGIN_HINT, isLoginUrl } from "../utils/url.ts";
-import { actionSummary, actionTimeoutMs, checkParams, coerceParams, resolveAction, formatActionLine, similarActions } from "./actions.ts";
+import { actionSummary, actionTimeoutMs, checkParams, coerceParams, normalizeParamNames, resolveAction, formatActionLine, similarActions } from "./actions.ts";
 
 /**
  * 失败的类别，只放 speedrun 确定知道的：not-defined 名字找不到；blocked 依赖写不出来；param 参数不对；
@@ -63,7 +63,7 @@ export function runWindowsOf(log: Pick<WindowLog, "freshName" | "openWindow" | "
   };
 }
 
-export type RunOptions = { depth?: number; chain?: string[]; signal?: AbortSignal; parentKey?: string; timeoutMs?: number; trace?: boolean };
+export type RunOptions = { depth?: number; chain?: string[]; signal?: AbortSignal; parentKey?: string; timeoutMs?: number; trace?: boolean; file?: string; site?: string };
 
 /** 一次 run（含嵌套调用的 action）共用的窗口级上下文：完整 stack、调用记录、draft 列表、失败现场图、取消信号。 */
 type RunContext = {
@@ -77,8 +77,8 @@ type RunContext = {
   failureShotPromise?: Promise<FailurePage | undefined>;
 };
 
-/** 用户写的文件：action、helpers。报错里只留这些文件的 stack 帧，speedrun 自己的完整存进 error.txt。 */
-const USER_DIRS = [ACTION_DIR, HELPERS_DIR].map((d) => `${d}${path.sep}`);
+/** 用户写的文件：action、helpers、staging。报错里只留这些文件的 stack 帧，speedrun 自己的完整存进 error.txt。 */
+const USER_DIRS = [ACTION_DIR, HELPERS_DIR, STAGING_DIR].map((d) => `${d}${path.sep}`);
 const isUserFrame = (line: string, dirs: string[]): boolean => /^\s*at /.test(line) && dirs.some((d) => line.includes(d));
 
 /** 报错原文 → 给 agent 看的：错误信息加用户文件的帧；at：第一个用户文件的位置（file:line）。 */
@@ -155,26 +155,37 @@ export class ActionRunner {
     if (opts.chain?.includes(name)) {
       return earlyFail("usage", `action 不能递归调用自己（${chain.join(" → ")}）`);
     }
-    const found = resolveAction(this.paths.actionDir, name);
-    if (!found.ok) {
-      if (found.kind === "ambiguous") {
-        return earlyFail("usage", `重名 action「${name}」同时存在于 ${found.sites.join("、")}：请重命名或合并其中之一，或暂用 ${found.sites[0]}/${name} 指定站点`);
+    let file: string;
+    let resolvedName = name;
+    let resolvedSite = opts.site;
+    if (opts.file) {
+      file = opts.file;
+      resolvedName = path.basename(file, ".js");
+    } else {
+      const found = resolveAction(this.paths.actionDir, name);
+      if (!found.ok) {
+        if (found.kind === "ambiguous") {
+          return earlyFail("usage", `重名 action「${name}」同时存在于 ${found.sites.join("、")}：请重命名或合并其中之一，或暂用 ${found.sites[0]}/${name} 指定站点`);
+        }
+        const near = similarActions(this.paths.actionDir, name);
+        const hint = near.length ? `；相近 action：${near.map((x) => formatActionLine(x)).join(" | ")}` : "";
+        return earlyFail("not-defined", `${name} is not defined（action 在 ${this.paths.actionDir}/<站点>/<名字>.js${hint}）`);
       }
-      const near = similarActions(this.paths.actionDir, name);
-      const hint = near.length ? `；相近 action：${near.map((x) => formatActionLine(x)).join(" | ")}` : "";
-      return earlyFail("not-defined", `${name} is not defined（action 在 ${this.paths.actionDir}/<站点>/<名字>.js${hint}）`);
+      file = found.file;
+      resolvedName = found.name;
+      resolvedSite = found.site;
     }
-    const file = found.file;
-    const summary = actionSummary(file, found.site);
+    const summary = actionSummary(file, resolvedSite);
     if (summary.status === "blocked") {
       return earlyFail("blocked", `[${name}] 是写不出来的 action（@status blocked，原因见 ${file} 的 @note）：不要再 debug，向用户说明卡在哪；有新证据才把 @status 改回 draft、在 @note 写明为什么`);
     }
+    params = normalizeParamNames(file, params);
     const problem = checkParams(file, params);
     if (problem) return earlyFail("param", `[${name}] ${problem}`);
     const typed = coerceParams(file, params);
     if ("error" in typed) return earlyFail("param", `[${name}] ${typed.error}`);
     params = typed.params;
-    const key = parentKey ?? this.windows.open(found.name, { action: name, params, ...(opts.trace ? { trace: true } : {}) });
+    const key = parentKey ?? this.windows.open(resolvedName, { action: name, params, ...(opts.file ? { staging: file } : {}), ...(opts.trace ? { trace: true } : {}) });
     if (!parentKey) {
       const controller = new AbortController();
       if (opts.signal) {
@@ -196,7 +207,7 @@ export class ActionRunner {
         if (parentKey) out.failedAction ??= name;
         else await this.decorateFailure(out, key, name, trace);
       }
-      if (out.status === "success" && summary.status === "draft") trace.drafts.add(file);
+      if (out.status === "success" && summary.status === "draft" && !opts.file) trace.drafts.add(file);
       if (!parentKey) this.attachWindowSummary(out, key, trace);
       return out;
     } finally {
@@ -205,10 +216,14 @@ export class ActionRunner {
     }
   }
 
-  /** 免落盘运行一段内联组合代码（spr run -e '<js>'）：共用一个 run 窗口，只能调 action() 和 sleep()。 */
+  /** 免落盘运行一段内联组合代码（spr run -e '<js>'）：共用一个 run 窗口，只能调 action()、batch() 和 sleep()。 */
   async runInline(code: string, opts: { timeoutMs?: number; signal?: AbortSignal; trace?: boolean } = {}): Promise<Outcome> {
     if (/^\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/.test(code)) {
-      return { status: "failure", code: "usage", error: "spr run -e 不要传外层箭头函数：直接写语句或表达式（自动运行在顶层 async 函数内，内置 action() 和 sleep()）" };
+      return { status: "failure", code: "usage", error: "spr run -e 不要传外层箭头函数：直接写语句或表达式（自动运行在顶层 async 函数内，内置 action()、batch() 和 sleep()）" };
+    }
+    const stripped = code.replace(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g, '""');
+    if (/(?:^|[^\w.$])run\s*\(/.test(stripped) && !/\b(?:function\s+run|(?:const|let|var)\s+run)\b/.test(stripped)) {
+      return { status: "failure", code: "usage", error: 'spr run -e 里调用已有 action 要写 action("名字", 参数)（不是 run(...)），批量并发用 batch(items, fn, { concurrency: 3 })' };
     }
     const key = this.windows.open("inline", { action: "-e", mode: "inline", ...(opts.trace ? { trace: true } : {}) });
     const controller = new AbortController();

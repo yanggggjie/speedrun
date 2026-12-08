@@ -314,4 +314,93 @@ await assert.rejects(wHost.op(w, "waitEnd", { id: id3, timeout: 50 }), /没等�
   await cHost.op(cs, "input", { action: "left_click", ref: "ref_2", force: true });
   assert.equal(sentInputs, 3, "disabled 传 force: true 时放行");
 }
+
+// 机制 1：Frame 0 removed 暖页自愈 + 只读 navigating 重试 + 网络不可达熔断 + 429 跨调用冷却
+{
+  let fetchAttempts = 0;
+  let readAttempts = 0;
+  let warmTabSeq = 70;
+  let unreachableUntil = 0;
+  let rateLimited = 0;
+  const oWin = {
+    acquire: async () => ++warmTabSeq,
+    acquireFetch: async () => ({ tabId: ++warmTabSeq, reused: false }),
+    release: () => {},
+    moved: () => {},
+    busy: () => () => {},
+    removeTab: () => {},
+    evictTab: async () => {},
+    originUnreachableMs: (origin: string) => (origin === "https://dead.example.com" && unreachableUntil > Date.now() ? unreachableUntil - Date.now() : 0),
+    markOriginUnreachable: (origin: string, ttl: number) => { if (origin === "https://dead.example.com") unreachableUntil = Date.now() + ttl; },
+    originCooldownMs: () => 0,
+    noteOriginRateLimit: (_origin: string, ms: number) => { rateLimited = ms; },
+  };
+  const oLink = {
+    request: async (name: string, args: Record<string, unknown>) => {
+      if (name === "call" && args.fn === "fetch") {
+        fetchAttempts++;
+        if (fetchAttempts === 1) throw new Error("Frame with ID 0 was removed.");
+        if (fetchAttempts === 3) return { v: { ok: true, status: 429, text: "slow down", size: 9, ms: 5 } };
+        return { v: { ok: true, status: 200, text: '{"ok":1}', size: 8, ms: 5 } };
+      }
+      if (name === "call" && args.fn === "pageText") {
+        readAttempts++;
+        if (readAttempts === 1) throw new Error("页面没有返回结果：页面在跳转（navigating）");
+        return { v: { url: "https://a.com/", title: "OK", text: "hello", total: 5 } };
+      }
+      if (name === "goto" && String(args.url).includes("dead.example.com")) {
+        throw new Error("页面加载失败（浏览器错误页，可能是网络不可达）：https://dead.example.com/");
+      }
+      return {};
+    },
+  };
+  const oHost = new RunHost({ link: oLink, win: oWin, ingest, raw } as never);
+  const s1 = new Session("heal-frame");
+  const r1 = await oHost.op(s1, "request", { url: "https://ok.example.com/api/1" }) as { status: number };
+  assert.equal(r1.status, 200, "纯 HTTP 暖页遇 Frame with ID 0 was removed 自动驱逐重建重试 1 次成功");
+  assert.equal(fetchAttempts, 2);
+
+  // 429 响应反写跨调用冷却水位
+  const r429 = await oHost.op(s1, "request", { url: "https://ok.example.com/api/2" }) as { status: number };
+  assert.equal(r429.status, 429);
+  assert.equal(rateLimited, 3_000, "429 自动写入 OriginState 冷却水位");
+
+  // 只读 pageText 遇 navigating 短退避重试 1 次成功
+  const s2 = new Session("heal-nav");
+  s2.tab = 99; s2.origin = "https://a.com";
+  const txt = await oHost.op(s2, "get_page_text", {}) as { text: string };
+  assert.equal(txt.text, "hello", "只读操作遇 navigating 自动退避重试成功");
+  assert.equal(readAttempts, 2);
+
+  // 不可达站点一旦标记熔断，后续请求立即快失败
+  oWin.markOriginUnreachable("https://dead.example.com", 60_000);
+  await assert.rejects(oHost.op(new Session("dead-1"), "request", { url: "https://dead.example.com/api" }), /刚刚网络不可达/, "熔断期内立即快失败");
+
+  // forceEscalate: true（HTTP 200 业务鉴权过期回调触发的强制续期）会驱逐旧暖页、走 warmUrl 升级并重发成功
+  let escGotos: string[] = [];
+  let escEvicted = 0;
+  const fLink = {
+    request: async (name: string, args: Record<string, unknown>) => {
+      if (name === "tabs") return { tabs: [{ tabId: 88, url: "https://biz.example.com/app", title: "App" }] };
+      if (name === "goto") { escGotos.push(String(args.url)); return { url: String(args.url), title: "App" }; }
+      if (name === "call" && args.fn === "quiet") return { v: { d: 0, n: 0 } };
+      if (name === "call" && args.fn === "fetch") return { v: { ok: true, status: 200, text: '{"code":0}', size: 10, ms: 5 } };
+      return {};
+    },
+  };
+  const fWin = {
+    ...win,
+    evictTab: async () => { escEvicted++; },
+    acquire: async () => 88,
+    acquireFetch: async () => 87,
+  };
+  const fIngest = { ...ingest, waitDelivered: async () => true };
+  const fHost = new RunHost({ link: fLink, win: fWin, ingest: fIngest, raw } as never);
+  const sForce = new Session("force-esc");
+  sForce.tab = 87; sForce.origin = "https://biz.example.com"; sForce.fetchOnly = true;
+  const rForce = await fHost.op(sForce, "request", { url: "https://biz.example.com/api/sql", warmUrl: "https://biz.example.com/sql", forceEscalate: true }) as { status: number };
+  assert.equal(rForce.status, 200, "forceEscalate 强制升级续期后请求成功");
+  assert.equal(escEvicted, 1, "forceEscalate 驱逐旧暖页");
+  assert.equal(escGotos[0], "https://biz.example.com/sql", "forceEscalate 优先使用 warmUrl");
+}
 console.log("host selfcheck ok");

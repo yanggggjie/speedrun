@@ -48,7 +48,7 @@ allowed-tools: Bash(~/.speedrun/bin/spr *)
      ~/.speedrun/bin/spr debug <窗口名> request <网址> [--method POST] [--json '<JSON>']
      ```
    - **本次就是翻很多页 / 处理很多条的批量任务**：在窗口里只做第 1 条看清请求，当场写成 `~/.speedrun/action/<站点>/<名字>.js`（写法见 `~/.speedrun/debug-guide.md`），再用 `spr run -e` 一次跑完——比手动点几十次快得多。
-   - **异步沉淀 `action`（重要）**：当 `spr debug` 输出末尾出现 `未沉淀窗口：<窗口目录>` 提示时，在回复用户的同一轮启动一个**后台 subagent**（当前宿主不支持后台 subagent 则用普通 subagent；完全没有 subagent 工具的环境才自己内联做），模型优先选**快速的中档编程模型**（如 Antigravity 用 `flash`、Claude Code 用 `sonnet`，不必用旗舰重推理模型，也避免用极简摘要小模型；若中档受限则继承当前模型），把 `<窗口目录>` 和本次任务一句话目标传给它，让它读取 `~/.speedrun/agents/distiller.md` 将窗口日志提炼为可复用的 `action`。
+   - **异步沉淀 `action`（重要）**：当 `spr debug` 输出末尾出现 `未沉淀窗口：<窗口目录>` 提示时，在回复用户的同一轮启动一个**后台 subagent**（当前宿主不支持后台 subagent 则用普通 subagent；完全没有 subagent 工具的环境才自己内联做），**默认继承当前强模型不降级**（后台异步不阻塞用户，沉淀涉及分析抓包/鉴权、五层最优路径选型与写码验真，降级为快速/轻模型容易理解偏差走弯路），把 `<窗口目录>` 和本次任务一句话目标传给它，让它读取 `~/.speedrun/agents/distiller.md` 将窗口日志提炼为可复用的 `action`。
 
 4. **测试 / 验收自己开发或部署的网页 → 用 `spr test`（免沉淀、自带 JS 报错与失败请求检测）**：
    - 本地服务（`localhost` / `127.0.0.1`）、线上/测试环境 UI 验收、多路由烟测，一律走 `spr test` 而不是 `spr debug`（不污染 `action` 沉淀漏斗，关窗无报错无截图自动清盘）。
@@ -62,18 +62,18 @@ allowed-tools: Bash(~/.speedrun/bin/spr *)
 | 命令 | 作用 |
 |---|---|
 | `spr ls [关键词]` | 查已有 `action` 的名字、完整参数签名与 `@write` 标记（同 `~/.speedrun/action/INDEX.md`） |
-| `spr run <action> [--<param> <value>] [--timeout 秒] [--output 文件] [--json]` | 运行单个 `action`（纯 HTTP 自动复用同源暖页）；`--output` 完整 JSON 写盘只打摘要，`--json` 纯 JSON 输出；`draft` 跑成功自动变 `verified` |
-| `spr run -e '<js>' [--timeout 秒] [--output 文件] [--json] [--trace]` | 在 1 个共享 `run` 窗口里免落盘组合调用 `action()`、`batch()` 与 `sleep()`（不能直接调页面操作）；默认轻量落盘，排障加 `--trace` |
+| `spr run <action> [--<param> <value>] [--timeout 秒] [--json]` | 运行单个 `action`（纯 HTTP 自动复用同源暖页；`--json` 纯 JSON 输出；`draft` 跑成功自动变 `verified`） |
+| `spr run -e '<js>' [--timeout 秒] [--json] [--trace]` | 在 1 个共享 `run` 窗口里免落盘组合调用 `action()`、`batch()` 与 `sleep()`（不能直接调页面操作）；默认轻量落盘，排障加 `--trace` |
 | `spr debug <名> navigate <网址\|tab 号\|back\|forward>` | 窗口没开就打开（列出同站已有 `action`、观察与紧凑页面视图/交互 `ref_N`），开着就跳转 |
 | `spr debug <名> request [方法] <网址> [--json …]` | 带登录态试探 HTTP 接口（窗口没开自动建窗走暖页），请求与响应落盘到 `requests/` 并可被 `distiller` 沉淀 |
-| `spr debug <名> steps '<JSON数组>'` | 同窗顺序执行多步确定性操作（`navigate`/`click`/`form_input`/`type`/`key`/`scroll`/`wait`/`screenshot`/`text`，支持 `ref` 或 `find`），首步 `navigate` 可自动建窗，遇错即停 |
+| `spr debug <名> steps '<JSON数组>'` | 同窗顺序执行多步确定性操作（`navigate`/`click`/`form_input`/`type`/`key`/`scroll`/`wait`/`screenshot`/`text`，支持 `ref`、`find`+`role`/`exact`/`nth`、`css` 与 `force: true`），首步 `navigate` 可自动建窗，遇错停在当前步可原窗续跑 |
 | `spr test <名> navigate\|steps\|computer\|form_input\|request … [--close]` | **测试与验收通道**：复用已登录 Chrome，每步自动汇报 JS `console.error`/异常与 HTTP ≥400/网络失败，不弹沉淀提示，关窗无报错无截图自动清理 |
 | `spr debug <名> computer <动作> …` | `left_click` / `right_click` / `double_click` / `hover` / `left_click_drag` / `scroll` / `scroll_to` / `type` / `key` / `wait` / `screenshot` / `zoom`（支持 `--ref ref_N`、`--find "<查询>"` 或坐标） |
 | `spr debug <名> form_input <ref_N\|--find "<查询>"> <值>` | 填文本框、选下拉框、勾选复选框（填完自动核对并附带新视图） |
 | `spr debug <名> find "<查询>"` / `read_page` / `get_page_text` | 需要完整正文或深层结构时按需查看 |
-| `spr debug <名> inspect --path <对象>` / `trace <函数路径…>` | 查看和追踪页面自身的 JS 对象与函数调用 |
+| `spr debug <名> eval '<JS>'` / `inspect --path <对象>` / `trace <函数路径…>` | 在当前页面求值、查看和追踪页面自身的 JS 对象与函数调用 |
 | `spr debug <名> close` / `spr debug list` | 关掉指定窗口（日志保留） / 列出当前开着的窗口 |
-| `spr tabs` / `status` / `doctor` / `daemon restart` | 用户标签页列表 / 运行状态与未验证 `draft` / 检查安装 / 重启 daemon |
+| `spr tabs` / `status` / `digest` / `doctor` / `daemon restart` | 用户标签页 / 状态与高税 Top 5 / 窗口与脚本优化摘要（含 `--inbox`） / 检查安装 / 重启 daemon |
 
 退出码：`0` 成功；`1` 操作失败（看报错、`error.txt` 或请求文件排查）；`2` `need-*` 需用户配合；`3` 命令或参数写法错误（改命令，不要原样重试）。同一个 `debug` 窗口上的命令一条一条发，不要并行；不同的 `spr run` 可以并行。
 

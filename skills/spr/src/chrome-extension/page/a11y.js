@@ -287,10 +287,11 @@
     return { url: location.href, title: document.title, text: out, count, truncated, viewport: [innerWidth, innerHeight] };
   };
 
-  // ---- find：按目的或文字找元素（最多 20 个），带 ref、坐标、在不在视口里、持久定位 ----
-  T.exec.findElements = ({ query, limit = 20 }) => {
+  // ---- find：按目的或文字找元素（最多 20 个），带 ref、坐标、在不在视口里、可交互标记、持久定位 ----
+  T.exec.findElements = ({ query, limit = 20, role: wantRole, exact = false }) => {
     const q = clean(query).toLowerCase();
     if (!q) throw new Error("find 要写查询，如 \"搜索框\"、\"评论\"");
+    const roleFilter = wantRole ? clean(wantRole).toLowerCase() : "";
     const words = q.split(" ").filter(Boolean);
     const hits = [];
     let more = 0;
@@ -298,9 +299,15 @@
       const tag = el.tagName.toLowerCase();
       if (/^(script|style|noscript|template|html|body|head)$/.test(tag) || !T.visible(el)) continue;
       const role = roleOf(el), name = nameOf(el);
+      if (roleFilter && (role || tag).toLowerCase() !== roleFilter) continue;
       const own = clean(el.textContent).slice(0, 200);
-      const hay = `${role} ${name} ${own} ${typeof el.placeholder === "string" ? el.placeholder : ""} ${el.getAttribute("aria-label") || ""} ${typeof el.title === "string" ? el.title : ""} ${typeof el.type === "string" ? el.type : ""} ${tag} ${el.id || ""}`.toLowerCase();
-      if (!words.every((w) => hay.includes(w))) continue;
+      if (exact) {
+        const label = (name || own).toLowerCase();
+        if (label !== q) continue;
+      } else {
+        const hay = `${role} ${name} ${own} ${typeof el.placeholder === "string" ? el.placeholder : ""} ${el.getAttribute("aria-label") || ""} ${typeof el.title === "string" ? el.title : ""} ${typeof el.type === "string" ? el.type : ""} ${tag} ${el.id || ""}`.toLowerCase();
+        if (!words.every((w) => hay.includes(w))) continue;
+      }
       // 只留最里面的：外层容器的文字包含了里面的元素，只报里面那个（除非外层本身可交互、里面的不可交互）
       hits.push(el);
     }
@@ -313,7 +320,7 @@
       items: inner.slice(0, limit).map((el) => {
         const r = el.getBoundingClientRect();
         const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2);
-        return { ref: T.refOf(el), role: roleOf(el) || el.tagName.toLowerCase(), name: (nameOf(el) || clean(el.textContent)).slice(0, 80), x, y, offViewport: !inViewport(x, y), loc: T.locOf(el) };
+        return { ref: T.refOf(el), role: roleOf(el) || el.tagName.toLowerCase(), name: (nameOf(el) || clean(el.textContent)).slice(0, 80), interactive: interactive(el), x, y, offViewport: !inViewport(x, y), loc: T.locOf(el) };
       }),
     };
   };

@@ -71,12 +71,36 @@ export function actionSummary(file: string, site?: string): ActionSummary {
 export type ParamType = "string" | "number" | "boolean" | "json";
 export interface ParamSpec { name: string; optional: boolean; type: ParamType; description: string }
 
-/** 解析文件头的 `@param <name> 说明`：<name> 只用英文字母、数字、下划线，后面可以带 `?`（可选）和 `:类型`（number、boolean、json，不写是字符串），如 `@param offset?:number 从第几条开始`。 */
+/** 解析文件头的 `@param <name> 说明`：<name> 只用英文字母、数字、下划线，后面可以带 `?`（可选）和 `:类型`（number、boolean、json，不写是字符串），如 `@param offset?:number 从第几条开始`（也兼容 `:boolean?` 或 `:boolean ?`）。 */
 export function paramSpecs(file: string): ParamSpec[] {
   return actionSummary(file).params.map((value) => {
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)(\?)?(?::(string|number|boolean|json))?(\?)?\s*(.*)$/s.exec(value);
-    return match ? { name: match[1]!, optional: Boolean(match[2] || match[4]), type: (match[3] ?? "string") as ParamType, description: match[5]! } : { name: value, optional: false, type: "string", description: "" };
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)(\?)?(?::(string|number|boolean|json))?(?:(\?)|\s+(\?)(?=\s|$))?\s*(.*)$/s.exec(value);
+    return match ? { name: match[1]!, optional: Boolean(match[2] || match[4] || match[5]), type: (match[3] ?? "string") as ParamType, description: match[6]! } : { name: value, optional: false, type: "string", description: "" };
   });
+}
+
+/** 无损大小写归一化：仅当传入参数名无精确匹配、且在声明的 @param 中存在唯一大小写不敏感匹配时才映射（不猜同义词）。 */
+export function normalizeParamNames(file: string, params: Record<string, unknown>): Record<string, unknown> {
+  const specs = paramSpecs(file);
+  const exact = new Set(specs.map((s) => s.name));
+  const byLower = new Map<string, string[]>();
+  for (const s of specs) {
+    const k = s.name.toLowerCase();
+    const arr = byLower.get(k) ?? [];
+    arr.push(s.name);
+    byLower.set(k, arr);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (exact.has(k)) { out[k] = v; continue; }
+    const hits = byLower.get(k.toLowerCase());
+    if (hits && hits.length === 1 && !(hits[0]! in params) && !(hits[0]! in out)) {
+      out[hits[0]!] = v;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
 }
 
 /** 按 @param 的类型转换参数（命令行传进来的都是字符串，嵌套 action() 传的可能已经是数字、对象）；转不了返回说明。 */
@@ -241,14 +265,14 @@ export function draftActions(actionDir: string): ActionSummary[] {
   return listActions(actionDir).filter((t) => t.status === "draft");
 }
 
-/** 单行紧凑签名，供 INDEX.md、`spr ls` 和 not-defined 相似推荐复用。 */
-export function formatActionLine(a: ActionSummary): string {
+/** 单行紧凑签名，供 INDEX.md、`spr ls` 和 not-defined 相似推荐复用（可选附带近期实测耗时/故障标签）。 */
+export function formatActionLine(a: ActionSummary, statBadge = ""): string {
   const ps = a.params.map((raw) => {
-    const m = /^([A-Za-z_][A-Za-z0-9_]*)(\?)?(?::(string|number|boolean|json))?(\?)?/.exec(raw);
+    const m = /^([A-Za-z_][A-Za-z0-9_]*)(\?)?(?::(string|number|boolean|json))?(?:(\?)|\s+(\?)(?=\s|$))?/.exec(raw);
     if (!m) return raw.split(/\s+/)[0]!;
-    return `--${m[1]}${m[2] || m[4] ? "?" : ""}${m[3] && m[3] !== "string" ? `:${m[3]}` : ""}`;
+    return `--${m[1]}${m[2] || m[4] || m[5] ? "?" : ""}${m[3] && m[3] !== "string" ? `:${m[3]}` : ""}`;
   });
-  const flags = [a.write ? "@write" : "", a.status !== "verified" ? `@${a.status}` : ""].filter(Boolean).join(" ");
+  const flags = [a.write ? "@write" : "", a.status !== "verified" ? `@${a.status}` : "", statBadge].filter(Boolean).join(" ");
   const desc = a.description.replace(/\s+/g, " ").slice(0, 60);
   return `${a.site ?? "?"} | ${a.name} | ${ps.join(", ") || "(无参)"}${flags ? ` | ${flags}` : ""}${desc ? ` | ${desc}` : ""}`;
 }
@@ -311,7 +335,7 @@ export function syncActionIndex(actionDir: string): string {
     `# speedrun action index (${all.length})`,
     `<!-- 自动生成；直接 spr ls [关键词] 或 rg 本文件拿名字和参数，不必逐个打开 .js 文件 -->`,
     `site | name | params | flags | description`,
-    ...all.map(formatActionLine),
+    ...all.map((a) => formatActionLine(a)),
     "",
   ].join("\n");
   try {

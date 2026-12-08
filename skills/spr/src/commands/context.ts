@@ -15,7 +15,7 @@ export type CallerInfo = {
   host?: string;
   session?: string;
   ppid?: number;
-  role?: "main" | "distiller";
+  role?: "main" | "distiller" | "optimizer";
   fromWindow?: string;
 };
 

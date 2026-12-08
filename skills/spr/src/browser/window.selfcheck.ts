@@ -142,4 +142,12 @@ assert.ok(Date.now() - tErr0 < 1_000, "撞浏览器错误页时应快失败，�
 assert.equal(open.size, 0, "错误页暖 tab 必须立即关闭");
 assert.equal(fastFailWin.isWarmQuarantined("https://err.example.com"), true, "robots.txt 撞浏览器错误页后自动记入短期隔离");
 assert.equal(fastFailWin.isWarmQuarantined("https://err.example.com", Date.now() + 11 * 60_000), false, "隔离超过 TTL 后自动解除以允许恢复试探");
+
+// 机制 1：OriginState 统一管理不可达熔断与跨调用 429/461 冷却水位
+fastFailWin.markOriginUnreachable("https://dead.example.com", 5_000);
+assert.ok(fastFailWin.originUnreachableMs("https://dead.example.com") > 0, "不可达熔断生效");
+assert.equal(fastFailWin.originUnreachableMs("https://dead.example.com", Date.now() + 6_000), 0, "熔断到期自动恢复");
+fastFailWin.noteOriginRateLimit("https://limit.example.com", 4_000);
+assert.ok(fastFailWin.originCooldownMs("https://limit.example.com") > 0, "限流冷却生效");
+assert.equal(fastFailWin.originCooldownMs("https://limit.example.com", Date.now() + 5_000), 0, "冷却到期自动清零");
 console.log("window.selfcheck ok");

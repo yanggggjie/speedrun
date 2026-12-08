@@ -147,7 +147,7 @@ async function collectChecks(): Promise<Check[]> {
     const seen = new Set<string>();
     const drifted: string[] = [];
     const deployedSkill = (() => { try { return fs.readFileSync(path.join(DATA_HOME, "SKILL.md"), "utf8"); } catch { return null; } })();
-    for (const rel of [".agents/skills/spr", ".claude/skills/spr", ".gemini/skills/spr"]) {
+    for (const rel of [".agents/skills/spr", ".claude/skills/spr", ".cursor/skills/spr", ".gemini/skills/spr"]) {
       const dir = path.join(home, rel);
       let real: string;
       try { real = fs.realpathSync(dir); } catch { continue; }

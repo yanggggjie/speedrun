@@ -216,4 +216,29 @@ const batchFailFast = await poolRunner.runInline(`return batch([1, 2], async (x)
 assert.equal(batchFailFast.status, "failure", "failFast: true 遇错即抛");
 assert.match(batchFailFast.error, /boom/);
 
+// 机制 4：参数无损大小写归一化、name:type ? 可选容错、run() 误写预检
+fs.writeFileSync(path.join(dir, "case-param.js"), `/**
+ * @status verified
+ * @param bizId 业务 ID
+ * @param includeTools:boolean ? 是否含工具详情
+ */
+export default async ({ bizId, includeTools = false }) => ({ bizId, includeTools });
+`);
+const normOk = await poolRunner.runAction("case-param", { bizid: "42" });
+assert.equal(normOk.status, "success", "大小写不敏感无歧义归一且兼容 :boolean ? 可选标记");
+assert.deepEqual(normOk.result, { bizId: "42", includeTools: false });
+
+const badUnknown = await poolRunner.runAction("case-param", { bizid: "42", query: "x" });
+assert.equal(badUnknown.status, "failure");
+assert.equal(badUnknown.code, "param", "绝不猜测同义词，未知参数仍 fail-loud 为 param");
+
+const runMistake = await poolRunner.runInline(`return run("case-param", { bizId: "1" })`);
+assert.equal(runMistake.status, "failure");
+assert.equal(runMistake.code, "usage", "误写 run() 在入口即拦截为 usage");
+assert.match(runMistake.error, /action\("名字", 参数\)/);
+
+const runInString = await poolRunner.runInline(`return action("case-param", { bizId: "run(1)" })`);
+assert.equal(runInString.status, "success", "字符串字面量里的 run( 不误判为误写 run()");
+assert.deepEqual(runInString.result, { bizId: "run(1)", includeTools: false });
+
 console.log("runner selfcheck ok");

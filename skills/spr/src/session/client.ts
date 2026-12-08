@@ -134,7 +134,11 @@ export function detectCaller(): Record<string, unknown> {
   const rawSession = process.env.SPR_SESSION || process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.CLAUDE_SESSION_ID || process.env.OPENCODE_SESSION_ID || process.env.CURSOR_TRACE_ID;
   const ppid = ancestorPid();
   const session = rawSession ? `s-${createHash("sha256").update(rawSession).digest("hex").slice(0, 12)}` : `p-${ppid}`;
-  const role: "main" | "distiller" = process.env.SPR_ROLE === "distiller" ? "distiller" : "main";
+  const role: "main" | "distiller" | "optimizer" = process.env.SPR_ROLE === "distiller"
+    ? "distiller"
+    : process.env.SPR_ROLE === "optimizer"
+      ? "optimizer"
+      : "main";
   const fromWindow = process.env.SPR_FROM?.trim() || undefined;
   return { ...(host ? { host } : {}), session, ppid, role, ...(fromWindow ? { fromWindow } : {}) };
 }

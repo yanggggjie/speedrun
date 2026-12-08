@@ -30,6 +30,8 @@ export type DebugWindow = {
   page?: PageSignals;
   apiUrl?: string;
   trace?: { until: number; paths: string[] };
+  /** 是否已在中途步骤提示过未沉淀（边沿触发：首次与关窗提示，中间步骤不刷屏）。 */
+  distillPrompted?: boolean;
 };
 
 /** 页面函数快照给观察的信号：页面主体是不是 canvas、页面接口的线索；fresh 是这次观察还没说过。 */

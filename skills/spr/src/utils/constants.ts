@@ -25,6 +25,8 @@ export const EXTENSION_COMMAND_TIMEOUT_MS = 90_000;
 
 /** 站点目录：<站点>/ 放 endpoints.json、page-api.json 和 action 文件；日志按窗口放在 debug-windows/、run-windows/，见 record/windowlog.ts。 */
 export const ACTION_DIR = path.join(DATA_HOME, "action");
+/** 后台优化/自愈的影子候选目录（同卷原子替换用，与 action/ 隔离以免污染索引或正在运行的脚本）。 */
+export const STAGING_DIR = path.join(DATA_HOME, "staging");
 /** run 窗口目录只留最近这么多个。 */
 export const RUN_WINDOWS_KEEP = 100;
 /** action 的 SDK（由 daemon 启动时从 src/action-lib 同步）；脚本里 import … from "spr"，~/.speedrun/node_modules/spr 链到它。 */
@@ -59,6 +61,6 @@ export const GOTO_WAIT_MS = 15_000;
 export const WAIT_REQUEST_MS = 15_000;
 /** 标签页这么久没有操作就解除调试器附着：页面不再渲染、被冻结，不吃 CPU；没有附着时「正在调试此浏览器」的横幅也会消失。下次操作自动重新附着（解冻几十毫秒）。 */
 export const TAB_IDLE_MS = 20_000;
-/** 纯 HTTP request() 暖页（robots.txt，从未 navigate 业务页）跨 run 复用池的存活时间与最大数量。 */
-export const FETCH_POOL_TTL_MS = 60_000;
-export const FETCH_POOL_MAX = 8;
+/** 纯 HTTP request() 暖页（robots.txt，从未 navigate 业务页）跨 run 复用池的存活时间与最大数量（闲置 20s 后已自动解除调试器附着，几乎零开销）。 */
+export const FETCH_POOL_TTL_MS = 300_000;
+export const FETCH_POOL_MAX = 12;
